@@ -1,10 +1,10 @@
 # Compatibility and release evidence
 
-Development used public dependency registries and upstream documentation. No account, production storage, media, or monitoring endpoint was contacted.
+The initial offline implementation used public dependency registries and upstream documentation. The later authorized test deployment is recorded separately below.
 
 ## Phase 0
 
-- The Python 3.13 hash lock resolves ytmusicapi 1.12.4, yt-dlp 2026.12.6, EJS 0.9.0, Mutagen 1.48.1, Requests 2.34.2, and Pillow 13.0.0. The installed yt-dlp wheel declares an exact EJS 0.9.0 dependency for the default extra. Its Python options use a dictionary for `js_runtimes`, and `remote_components=[]` disables remote solver fetches. Upstream documents Deno 2.3 or newer, and the EJS project currently lists 2.6 or newer. [yt-dlp EJS](https://github.com/yt-dlp/yt-dlp/wiki/EJS) · [EJS project](https://github.com/yt-dlp/ejs)
+- The [archived Phase 0 Python 3.13 hash lock](requirements-validated.lock) resolves ytmusicapi 1.12.4, yt-dlp 2026.12.6, EJS 0.9.0, Mutagen 1.48.1, Requests 2.34.2, and Pillow 13.0.0. The installed yt-dlp wheel declares an exact EJS 0.9.0 dependency for the default extra. Its Python options use a dictionary for `js_runtimes`, and `remote_components=[]` disables remote solver fetches. Upstream documents Deno 2.3 or newer, and the EJS project currently lists 2.6 or newer. [yt-dlp EJS](https://github.com/yt-dlp/yt-dlp/wiki/EJS) · [EJS project](https://github.com/yt-dlp/ejs)
 - Registry digests were verified with Docker pull. Debian 13 slim uses `sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0`. Deno 2.6.0 uses `sha256:e76562c56fbcbda664e9ca7dce0a934496401fe78c0f64d03f76b9b62b3064b8`.
 - Inspected the locked ytmusicapi wheel's `mixins/playlists.py`, `parsers/playlists.py` and `continuations.py`. `get_liked_songs` authenticates and delegates to `get_playlist("LM", limit)`. `None` requests all rows, but the parser can stop on a missing/malformed continuation, and the normal limit is passed to the continuation loop after the first page. Header counts cannot independently establish completeness. The application uses the pinned request and row parser with explicit cursor and page validation. It preserves response order and caps LM after 100 rows by default. Live newest-first ordering remains unverified. More than 100 new likes between cycles can escape discovery. [ytmusicapi release](https://pypi.org/project/ytmusicapi/1.12.4/)
 - Inspected the wheel's `mixins/browsing.py`, `parsers/search.py`, and `models/content/enums.py`. Playlist and search rows expose `videoType` when available. Player lookup exposes `videoDetails.videoId`, `lengthSeconds`, and can expose `musicVideoType`. ATV and OMV are official audio and video evidence respectively. UGC is not conclusive nonmusic evidence. The playlist row parser recognizes `MUSIC_PAGE_TYPE_NON_MUSIC_AUDIO_TRACK_PAGE` for items such as podcast episodes. `get_album` exposes album artists, thumbnails, year, and track rows with number and duration. The pinned parser can fill empty row artists from album artists, so catalog track credits take precedence. The inspected shape gives no reliable disc number or disc total.
@@ -64,12 +64,26 @@ The build used the signed Debian indexes at archive timestamp `20261207T000000Z`
 | A33 | Pass | Reconciliation required an explicit action, rejected retry over a conflict, reused a valid stage and audited both retry and mark-delivered |
 | A34 | Pending | No authorized DroppedNeedle instance was used |
 
+## Authorized test deployment
+
+A read-only private Liked Music probe passed using the operator's configured browser authentication. Full Liked Music initialization reached an apparent final page while the reported track count remained higher than the number of returned rows. An additional full initialization attempt produced the same failure. The service reported `playlist_count_short`, left the playlist uninitialized, and the worker was kept stopped. Private playlist access is verified for this deployment. Snapshot completeness, live newest-first ordering, and media access remain open.
+
+The operator later authorized a baseline of the available Liked Music rows. Initialization recorded `baseline_complete=false` with zero queued tracks. The worker started under `/opt` and the first normal poll completed UP with Kuma disabled and zero eligible observations. The follow-up image passed 49 tests with Docker networking disabled, including strict and opt-in short playlist handling and the state schema upgrade. [Upstream report of shorter playlist snapshots](https://github.com/sigma67/ytmusicapi/issues/778)
+
+### Deployment follow-up verification
+
+The Docker build now resolves current Python wheels from `requirements.in`. The archived hashes record the tested Phase 0 dependency set. A cache-free build and the network-disabled Compose smoke passed after the build-policy change. The later video-artwork image built successfully and passed all 62 tests with Docker networking disabled. Run the suite using the Docker command in [Operations](OPERATIONS.md#build-and-test).
+
+An authorized live test confirmed private playlist access and audio handoff to the watch folder. The operator-approved original-video path delivered audio and used local single-release tags where catalog album metadata was missing. YouTube Music supplied rectangular thumbnails for that path. The deployed retag operation embedded them and verified that the example's audio stream hash was unchanged.
+
+The worker's terminal Kuma UP and DOWN pushes were acknowledged during the test deployment. The offline suite exercised progress pushes and confirmed that a progress heartbeat preserves DOWN when unresolved work exists. Importer pickup and upgrade eligibility remain deployment checks.
+
 ## Release checklist
 
 - [x] Pass A01–A33 offline or with the reproducible container and Compose checks above.
-- [ ] On an authorized test account, verify private browser auth, complete LM and regular pagination, live newest-first LM ordering, actual album responses and artwork, and yt-dlp access to explicitly authorized canonical media. Exact live catalog shapes and extractable bitrates remain unverified. Unknown pagination and catalog shapes fail closed.
+- [ ] On an authorized test account, verify complete LM and regular pagination, live newest-first LM ordering, actual album responses and artwork, and yt-dlp access to explicitly authorized canonical media. Exact live catalog shapes and extractable bitrates remain unverified. Unknown pagination and catalog shapes fail closed.
 - [ ] On a disposable DroppedNeedle instance, feed authorized single-track M4A and Ogg Opus fixtures with cover art through the real watcher. Verify organization, upgrade eligibility, and retention if an upgrade is unavailable. Record the tested DroppedNeedle version and whether flat single-track import works.
-- [ ] Verify DOWN and recovery using a disposable Kuma push monitor.
+- [ ] Verify missed-heartbeat detection and recovery with a disposable Kuma push monitor.
 - [ ] Confirm copyright holder and year before publishing under MIT.
 
 The offline results establish handoff behavior on the tested local filesystem. Deployment-dependent checks require authorization before accessing any account, importer, storage mount or monitor.

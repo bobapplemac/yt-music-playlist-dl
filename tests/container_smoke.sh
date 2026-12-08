@@ -41,6 +41,7 @@ with open("resolved.json") as file:
 service = config["services"]["yt-music-playlist-dl"]
 assert service["user"] == f"{os.environ['PUID']}:{os.environ['PGID']}"
 assert service["init"] and service["cap_drop"] == ["ALL"]
+assert service["build"]["no_cache"]
 assert not service.get("ports") and not config.get("volumes")
 assert {mount["target"] for mount in service["volumes"]} == {"/data", "/output"}
 assert all(mount["type"] == "bind" and not mount.get("bind", {}).get("create_host_path")

@@ -36,6 +36,7 @@ class FixtureAdapter:
         self.scans = []
         self.downloads = []
         self.pushes = []
+        self.push_messages = []
         self.kuma_error = False
         self.resolve_error = {}
 
@@ -49,14 +50,14 @@ class FixtureAdapter:
             raise result
         return result
 
-    def resolve(self, row, deadline):
+    def resolve(self, row, deadline, *, approved=False, trusted=False):
         identifier = row["videoId"]
         if identifier in self.resolve_error:
             raise self.resolve_error[identifier]
         return Track(AUDIO if identifier == VIDEO else identifier, "Song", ("Artist",), "Compilation",
                      ("Various Artists",), 2, (ART_URL,))
 
-    def acquire(self, track, job, deadline):
+    def acquire(self, track, job, deadline, *, on_wait=None):
         self.downloads.append(track.canonical)
         file = job / "artifact.m4a"
         file.write_bytes(b"offline acquisition adapter fixture")
@@ -64,6 +65,7 @@ class FixtureAdapter:
 
     def push(self, up, message, elapsed, deadline):
         self.pushes.append(up)
+        self.push_messages.append(message)
         if self.kuma_error:
             raise Failure("kuma_push_failed")
 
@@ -112,6 +114,18 @@ class ServiceTests(unittest.TestCase):
         with State(self.cfg.database) as reopened:
             self.assertEqual(cycle(self.cfg, reopened, self.adapter, self.stop), 0)
         self.assertEqual(self.adapter.downloads, [AUDIO])
+
+    def test_trust_applies_only_to_new_liked_observations(self):
+        regular = "PLregular123"
+        self.cfg = replace(self.cfg, playlists=("LM", regular), trust_liked=True)
+        self.state.snapshot("LM", [song(1)], backfill=False)
+        self.state.backfill_liked([song(1)], 1)
+        self.adapter.playlists = {"LM": [song(2), song(1)], regular: [song(3)]}
+        with patch.object(self.adapter, "resolve", wraps=self.adapter.resolve) as lookup:
+            self.assertEqual(self.run_cycle(), 0)
+        actual = {args[0]["videoId"]: kwargs["trusted"] for args, kwargs in lookup.call_args_list}
+        self.assertEqual(actual, {song(1)["videoId"]: False, song(2)["videoId"]: True,
+                                  song(3)["videoId"]: False})
 
     def test_A15_failed_acquisition_leaves_no_public_artifact(self):
         self.adapter.playlists["LM"] = [{"videoId": AUDIO}]
@@ -206,6 +220,44 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(self.run_cycle(), 1)
         self.assertEqual(self.state.track(song(2)["videoId"])["status"], "pending")
         self.assertEqual(self.adapter.downloads, [])
+
+    def test_slow_download_sends_progress_then_one_terminal_heartbeat(self):
+        self.adapter.playlists["LM"] = [{"videoId": AUDIO}]
+        clock = [100.0]
+        acquire = self.adapter.acquire
+
+        def slow_download(track, job, deadline, *, on_wait):
+            clock[0] += self.cfg.kuma_progress_interval
+            on_wait()
+            on_wait()
+            return acquire(track, job, deadline)
+
+        with patch("service.time.monotonic", side_effect=lambda: clock[0]), patch.object(
+                self.adapter, "acquire", side_effect=slow_download):
+            self.assertEqual(self.run_cycle(), 0)
+        self.assertEqual(self.adapter.pushes, [True, True])
+        self.assertTrue(self.adapter.push_messages[0].startswith("in_progress "))
+        self.assertFalse(self.adapter.push_messages[1].startswith("in_progress "))
+        self.assertEqual(self.state.summary(("LM",))["last_health"]["outcome"], "UP")
+
+    def test_progress_preserves_down_when_a_track_is_blocked(self):
+        self.state.snapshot("LM", [song(1)], backfill=True)
+        self.state.transition(song(1)["videoId"], "blocked", code="fixture_block")
+        self.adapter.playlists["LM"] = [{"videoId": AUDIO}]
+        clock = [100.0]
+        acquire = self.adapter.acquire
+
+        def slow_download(track, job, deadline, *, on_wait):
+            clock[0] += self.cfg.kuma_progress_interval
+            on_wait()
+            return acquire(track, job, deadline)
+
+        with patch("service.time.monotonic", side_effect=lambda: clock[0]), patch.object(
+                self.adapter, "acquire", side_effect=slow_download):
+            self.assertEqual(self.run_cycle(), 1)
+        self.assertEqual(self.adapter.pushes, [False, False])
+        self.assertTrue(self.adapter.push_messages[0].startswith("in_progress "))
+        self.assertEqual(self.state.summary(("LM",))["last_health"]["push"], "sent")
 
     def test_A26_failed_kuma_retains_outcome_and_sanitizes_logs(self):
         self.adapter.kuma_error = True
@@ -363,6 +415,17 @@ class CLITests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(output)["tracks"]["pending"], 0)
         self.assertEqual((data / "state.db").read_bytes(), before)
+        self.assertFalse((self.root / "pushed").exists())
+
+    def test_opt_in_short_liked_initialization_is_forward_only(self):
+        code, _, err = self.cli("init", "--allow-short-liked-baseline")
+        self.assertEqual(code, 0, err)
+        code, output, err = self.cli("status")
+        self.assertEqual(code, 0, err)
+        state = json.loads(output)
+        self.assertFalse(state["playlists"]["LM"]["baseline_complete"])
+        self.assertIsNone(state["playlists"]["LM"]["last_success_at"])
+        self.assertEqual(state["tracks"]["pending"], 0)
         self.assertFalse((self.root / "pushed").exists())
 
     def test_A31_invalid_credentials_are_sanitized_in_real_cli(self):

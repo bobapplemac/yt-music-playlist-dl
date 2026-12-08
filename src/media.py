@@ -54,8 +54,8 @@ def filename(track: Track, suffix: str) -> str:
     return f"{stem or 'track'} [{track.canonical}]{suffix}"
 
 
-def process(source: Path, folder: Path, track: Track, cover: bytes, edge: int,
-            *, mode: str, bitrate: str) -> tuple[Path, str, int | None]:
+def process(source: Path, folder: Path, track: Track, cover: bytes | None,
+            dimensions: tuple[int, int], *, mode: str, bitrate: str) -> tuple[Path, str, int | None]:
     original_codec, _, duration, _ = probe(source)
     if not within_duration(duration, track.duration):
         raise Failure("media_catalog_duration_mismatch")
@@ -69,7 +69,7 @@ def process(source: Path, folder: Path, track: Track, cover: bytes, edge: int,
         *encode, str(destination),
     ])
     try:
-        tag(destination, track, cover, edge)
+        tag(destination, track, cover, dimensions)
     except Failure:
         raise
     except Exception:

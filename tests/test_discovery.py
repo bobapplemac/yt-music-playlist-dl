@@ -1,12 +1,14 @@
 import os
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 from common import Failure
 from config import Config, ConfigError
 from source import snapshot_rows, strict_pages
-from state import State
+from state import SCHEMA, State
 
 
 def song(number):
@@ -33,6 +35,79 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(self.state.db.execute("SELECT count(*) FROM observations").fetchone()[0], 175)
         self.assertEqual(self.poll("LM", [song(200)] + [song(i) for i in range(100)] + [song(201)]), 1)
         self.assertEqual([row["original_id"] for row in self.state.due()], [song(200)["videoId"]])
+
+    def test_explicit_short_baseline_stays_incomplete_after_successful_poll(self):
+        self.assertEqual(self.state.snapshot("LM", [song(1)], backfill=False, complete=False), 0)
+        initial = self.state.summary(("LM",))["playlists"]["LM"]
+        self.assertFalse(initial["baseline_complete"])
+        self.assertIsNone(initial["last_success_at"])
+        self.assertEqual(self.poll("LM", [song(1), song(2)]), 1)
+        later = self.state.summary(("LM",))["playlists"]["LM"]
+        self.assertFalse(later["baseline_complete"])
+        self.assertIsNotNone(later["last_success_at"])
+        self.assertEqual([row["original_id"] for row in self.state.due()], [song(2)["videoId"]])
+
+    def test_v1_state_remains_readable_and_upgrades_on_write(self):
+        path = self.path.with_name("v1.db")
+        v1 = SCHEMA.replace(",\n    baseline_complete INTEGER NOT NULL DEFAULT 1 CHECK (baseline_complete IN (0, 1))", "")
+        v1 = v1.replace(", approved_video_at REAL", "")
+        with closing(sqlite3.connect(path)) as old:
+            old.executescript(v1 + "PRAGMA user_version=1; INSERT INTO playlists VALUES ('LM',1,2);")
+        with State(path, readonly=True) as view:
+            self.assertTrue(view.summary(("LM",))["playlists"]["LM"]["baseline_complete"])
+        with State(path) as upgraded:
+            self.assertEqual(upgraded.db.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertTrue(upgraded.summary(("LM",))["playlists"]["LM"]["baseline_complete"])
+
+    def test_liked_backfill_preserves_baseline_and_prior_delivery(self):
+        old = [song(i) for i in range(150)]
+        self.poll("LM", old)
+        self.poll("LM", [song(999)])
+        delivered = song(999)["videoId"]
+        self.state.associate(delivered, delivered)
+        self.state.transition(delivered, "delivered")
+        original = self.state.db.execute("SELECT * FROM observations ORDER BY rowid").fetchall()
+
+        self.assertEqual(self.state.backfill_liked([song(999), *old], 100), (100, 100))
+        self.assertEqual(self.state.backfill_liked([song(999), *old], 100), (100, 0))
+        self.assertEqual(self.state.track(delivered)["status"], "delivered")
+        self.assertEqual([row["original_id"] for row in self.state.due()], [row["videoId"] for row in old[:100]])
+        self.assertEqual(self.state.db.execute("SELECT * FROM observations ORDER BY rowid").fetchall(), original)
+
+    def test_only_explicitly_approved_video_is_requeued(self):
+        first, second = (song(i) for i in (1, 2))
+        self.poll("LM", [first, second], backfill=True)
+        self.state.transition(first["videoId"], "blocked", code="omv_no_confident_match")
+        self.state.transition(second["videoId"], "blocked", code="unsupported_catalog_type")
+        with self.assertRaisesRegex(Failure, "video_not_eligible_for_approval"):
+            self.state.approve_videos([first["videoId"], song(3)["videoId"]])
+        self.assertIsNone(self.state.track(first["videoId"])["approved_video_at"])
+        self.assertEqual(self.state.approve_videos([first["videoId"]]), 1)
+        self.assertEqual(self.state.approve_videos([first["videoId"]]), 0)
+        self.assertEqual(self.state.track(first["videoId"])["status"], "pending")
+        self.assertIsNotNone(self.state.track(first["videoId"])["approved_video_at"])
+        self.assertEqual(self.state.track(second["videoId"])["status"], "blocked")
+
+    def test_skip_catalog_blocks_retains_history_and_prevents_retry(self):
+        first, second = (song(i) for i in (1, 2))
+        self.poll("LM", [first])
+        self.poll("LM", [first, second])
+        self.assertFalse(self.state.liked_as_new(first["videoId"]))
+        self.assertTrue(self.state.liked_as_new(second["videoId"]))
+        self.state.transition(second["videoId"], "blocked", attempts=1, code="unsupported_catalog_type")
+        with self.assertRaisesRegex(Failure, "video_not_eligible_for_skip"):
+            self.state.skip_videos([second["videoId"], first["videoId"]])
+        self.assertEqual(self.state.track(second["videoId"])["status"], "blocked")
+        self.assertEqual(self.state.skip_videos([second["videoId"]]), 1)
+        self.assertEqual(self.state.skip_videos([second["videoId"]]), 0)
+        self.assertEqual(self.poll("LM", [second]), 0)
+        skipped = self.state.track(second["videoId"])
+        self.assertEqual((skipped["status"], skipped["attempts"], skipped["last_error_code"]),
+                         ("skipped", 1, "unsupported_catalog_type"))
+        self.assertEqual(self.state.counts()["blocked"], 0)
+        self.assertEqual(self.state.counts()["skipped"], 1)
+        self.assertEqual(self.state.due(), [])
+        self.assertEqual(self.state.summary(("LM",))["recent_reconciliation"][0]["action"], "skip-video")
 
     def test_A02_malformed_pagination_and_transaction_failure(self):
         first = {"contents": [{"musicResponsiveListItemRenderer": song(0)}, {"continuationItemRenderer": {}}]}

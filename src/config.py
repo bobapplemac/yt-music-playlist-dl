@@ -94,10 +94,12 @@ class Config:
     liked_limit: int
     backfill: bool
     resolve_videos: bool
+    trust_liked: bool
     audio_mode: str
     mp3_bitrate: str
     kuma_enabled: bool
     kuma_url: str = field(repr=False)
+    kuma_progress_interval: int
     budget: int
     retry_initial: int
     retry_max: int
@@ -169,6 +171,8 @@ class Config:
             playlist_ids(env.get("YTMUSIC_PLAYLISTS", "LM")), data, output, auth, cookies,
             integer("POLL_INTERVAL", 300), integer("LIKED_MUSIC_LIMIT", 100, maximum=100),
             boolean("BACKFILL_EXISTING", "false"), boolean("RESOLVE_MUSIC_VIDEOS", "true"),
-            mode, rate, enabled, url, integer("CYCLE_BUDGET_SECONDS", 900),
+            boolean("TRUST_LIKED_MUSIC", "false"),
+            mode, rate, enabled, url, integer("KUMA_PROGRESS_INTERVAL_SECONDS", 120, 0),
+            integer("CYCLE_BUDGET_SECONDS", 900),
             low, high, integer("MAX_ATTEMPTS", 0, 0), level,
         )

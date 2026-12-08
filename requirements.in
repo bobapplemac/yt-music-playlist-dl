@@ -1,7 +1,6 @@
-# Resolve with uv pip compile --generate-hashes for Python 3.13.
+# Resolved at build time for Python 3.13.
 ytmusicapi
 yt-dlp[default]
-yt-dlp-ejs
 mutagen
 requests
 Pillow

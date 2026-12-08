@@ -1,6 +1,8 @@
 services:
   yt-music-playlist-dl:
-    build: .
+    build:
+      context: .
+      no_cache: true
     image: yt-music-playlist-dl:local
     container_name: yt-music-playlist-dl
     restart: unless-stopped

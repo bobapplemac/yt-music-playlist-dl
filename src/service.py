@@ -3,7 +3,7 @@ import logging
 import os
 import sqlite3
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import mkdtemp
@@ -27,8 +27,11 @@ LOG = logging.getLogger(__name__)
 class Adapter(Protocol):
     def preflight(self, deadline: float) -> None: ...
     def snapshot(self, playlist: str, limit: int | None, deadline: float) -> list[Row]: ...
-    def resolve(self, row: Row, deadline: float) -> Track | None: ...
-    def acquire(self, track: Track, job: Path, deadline: float) -> tuple[Path, str, int | None]: ...
+    def liked_baseline(self, deadline: float) -> tuple[list[Row], bool]: ...
+    def resolve(self, row: Row, deadline: float, *, approved: bool = False,
+                trusted: bool = False) -> Track | None: ...
+    def acquire(self, track: Track, job: Path, deadline: float,
+                *, on_wait: Callable[[], None] | None = None) -> tuple[Path, str, int | None]: ...
     def push(self, up: bool, message: str, elapsed: int, deadline: float) -> None: ...
 
 
@@ -48,7 +51,7 @@ def worker_lock(config: Config) -> Iterator[None]:
 
 
 def discover(config: Config, state: State, adapter: Adapter, deadline: float, stop: Event,
-             *, initialize: bool = False, dry: bool = False) -> tuple[bool, bool]:
+             *, initialize: bool = False, dry: bool = False, allow_short_liked: bool = False) -> tuple[bool, bool]:
     """Return success and whether catalog requests should be deferred this cycle."""
     success = True
     for playlist in config.playlists:
@@ -59,7 +62,11 @@ def discover(config: Config, state: State, adapter: Adapter, deadline: float, st
         if stop.is_set():
             return False, True
         try:
-            raw = adapter.snapshot(playlist, limit, deadline)
+            complete = True
+            if initialize and allow_short_liked and playlist == "LM":
+                raw, complete = adapter.liked_baseline(deadline)
+            else:
+                raw = adapter.snapshot(playlist, limit, deadline)
             rows, unavailable = snapshot_rows(raw, limit)
             if dry:
                 action = "eligible" if initialized or config.backfill else "baseline"
@@ -68,7 +75,10 @@ def discover(config: Config, state: State, adapter: Adapter, deadline: float, st
                     row["videoId"] for row in unseen
                 ], "unavailable": unavailable}))
             else:
-                count = state.snapshot(playlist, rows, backfill=config.backfill and not initialize)
+                count = state.snapshot(playlist, rows, backfill=config.backfill and not initialize,
+                                       complete=complete)
+                if not complete:
+                    LOG.warning("playlist=LM reason=operator_accepted_short_baseline")
                 LOG.info("playlist=%s observed=%d unavailable=%d eligible_observations=%d",
                          playlist, len(rows), unavailable, count)
         except Failure as error:
@@ -92,10 +102,12 @@ def retry(config: Config, state: State, row, error: Failure) -> None:
 
 
 def process_jobs(config: Config, state: State, delivery: Delivery, adapter: Adapter,
-                 deadline: float, stop: Event) -> bool:
+                 deadline: float, stop: Event, progress: Callable[[], None] | None) -> bool:
     for queued in state.due():
         if stop.is_set() or time.monotonic() >= deadline:
             break
+        if progress is not None:
+            progress()
         identifier = queued["original_id"]
         row = state.track(identifier)
         if row["status"] not in {"pending", "retry"}:
@@ -103,7 +115,9 @@ def process_jobs(config: Config, state: State, delivery: Delivery, adapter: Adap
         if row["canonical_id"] and delivery.row(row["canonical_id"]):
             continue  # Any prepared journal was handled by recovery for this cycle.
         try:
-            track = adapter.resolve(json.loads(row["evidence"]), deadline)
+            trusted = config.trust_liked and "LM" in config.playlists and state.liked_as_new(identifier)
+            track = adapter.resolve(json.loads(row["evidence"]), deadline,
+                                    approved=row["approved_video_at"] is not None, trusted=trusted)
             if track is None:
                 state.transition(identifier, "ignored_non_music", code="confirmed_nonmusic")
                 LOG.info("track=%s disposition=ignored_non_music", identifier)
@@ -113,7 +127,7 @@ def process_jobs(config: Config, state: State, delivery: Delivery, adapter: Adap
             if stop.is_set():
                 break
             folder = Path(mkdtemp(prefix=".ytm-job-", dir=config.staging))
-            artifact, codec, bitrate = adapter.acquire(track, folder, deadline)
+            artifact, codec, bitrate = adapter.acquire(track, folder, deadline, on_wait=progress)
             if stop.is_set() or time.monotonic() >= deadline:
                 break
             delivery.prepare(track.canonical, artifact, filename(track, artifact.suffix))
@@ -140,6 +154,15 @@ def process_jobs(config: Config, state: State, delivery: Delivery, adapter: Adap
     return not stop.is_set()
 
 
+def health_summary(state: State, success: bool) -> tuple[bool, str]:
+    try:
+        counts = state.counts()
+        clear = not any(counts[status] for status in ("retry", "blocked", "uncertain_delivery"))
+        return success and clear, " ".join(f"{key}={value}" for key, value in counts.items())
+    except sqlite3.Error:
+        return False, "state_unavailable"
+
+
 def terminal(config: Config, adapter: Adapter, success: bool, message: str, start: float, deadline: float) -> str:
     if not config.kuma_enabled:
         return "disabled"
@@ -160,13 +183,31 @@ def cycle(config: Config, state: State, adapter: Adapter, stop: Event) -> int:
         return not stop.is_set() and time.monotonic() < work_deadline
 
     success = False
+    next_progress = start + config.kuma_progress_interval
+    discovered = recovered = False
+
+    def progress() -> None:
+        nonlocal next_progress
+        now = time.monotonic()
+        if now < next_progress or not ready() or work_deadline - now < 1:
+            return
+        next_progress = now + config.kuma_progress_interval
+        up, counts = health_summary(state, recovered and discovered)
+        try:
+            adapter.push(up, "in_progress " + counts, round((now - start) * 1000), work_deadline)
+        except (Failure, BudgetSpent, Interrupted, OSError):
+            LOG.warning("kuma_progress_push_failed")
+        else:
+            LOG.info("cycle_progress=%s push=sent %s", "UP" if up else "DOWN", counts)
+
+    notify = progress if config.kuma_enabled and config.kuma_progress_interval else None
     try:
         validate_output(config)
         delivery = Delivery(config, state)
         recovered = delivery.recover(ready)
         adapter.preflight(work_deadline)
         discovered, deferred = discover(config, state, adapter, work_deadline, stop)
-        processed = not deferred and process_jobs(config, state, delivery, adapter, work_deadline, stop)
+        processed = not deferred and process_jobs(config, state, delivery, adapter, work_deadline, stop, notify)
         delivery.cleanup(ready)
         success = recovered and discovered and processed
     except Failure as error:
@@ -175,13 +216,7 @@ def cycle(config: Config, state: State, adapter: Adapter, stop: Event) -> int:
         LOG.error("cycle reason=interrupted_or_cycle_budget")
     except (OSError, sqlite3.Error):
         LOG.error("cycle reason=local_io_error")
-    try:
-        counts = state.counts()
-        success = success and not any(counts[status] for status in ("retry", "blocked", "uncertain_delivery"))
-        message = " ".join(f"{key}={value}" for key, value in counts.items())
-    except sqlite3.Error:
-        success = False
-        message = "state_unavailable"
+    success, message = health_summary(state, success)
     outcome = "UP" if success else "DOWN"
     sent = terminal(config, adapter, success, message, start, deadline)
     LOG.info("cycle=%s push=%s %s", outcome, sent, message)

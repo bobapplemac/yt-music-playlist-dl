@@ -4,6 +4,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from threading import Event
 from typing import Any
@@ -23,7 +24,7 @@ class Runtime:
         self.stop = stop
 
     def call(self, operation: str, payload: Any, deadline: float, limit: float = 105,
-             *, terminal: bool = False) -> Any:
+             *, terminal: bool = False, on_wait: Callable[[], None] | None = None) -> Any:
         started = time.monotonic()
         end = min(started + limit, deadline)
         if not terminal and self.stop.is_set():
@@ -50,6 +51,8 @@ class Runtime:
                         break
                     except subprocess.TimeoutExpired:
                         request = None
+                        if on_wait is not None and not self.stop.is_set():
+                            on_wait()
             finally:
                 if child.returncode is None:
                     try:
@@ -73,13 +76,19 @@ class Runtime:
     def snapshot(self, playlist: str, limit: int | None, deadline: float):
         return self.call("snapshot", [playlist, limit], deadline)
 
-    def resolve(self, row: dict, deadline: float) -> Track | None:
-        resolved = self.call("catalog", row, deadline, 40)
+    def liked_baseline(self, deadline: float) -> tuple[list[dict], bool]:
+        rows, complete = self.call("liked_baseline", None, deadline)
+        return rows, complete
+
+    def resolve(self, row: dict, deadline: float, *, approved: bool = False,
+                trusted: bool = False) -> Track | None:
+        resolved = self.call("catalog", [row, approved, trusted], deadline, 40)
         return Track(**resolved) if resolved is not None else None
 
-    def acquire(self, track: Track, job: Path, deadline: float) -> tuple[Path, str, int | None]:
+    def acquire(self, track: Track, job: Path, deadline: float,
+                *, on_wait: Callable[[], None] | None = None) -> tuple[Path, str, int | None]:
         from dataclasses import asdict
-        name, codec, bitrate = self.call("media", [asdict(track), str(job)], deadline)
+        name, codec, bitrate = self.call("media", [asdict(track), str(job)], deadline, on_wait=on_wait)
         return job / name, codec, bitrate
 
     def push(self, up: bool, message: str, elapsed: int, deadline: float) -> None:

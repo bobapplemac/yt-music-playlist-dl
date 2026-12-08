@@ -33,7 +33,7 @@ All automated tests offline with fake playlist/catalog/acquisition/health adapte
 | A27 | Empty successful poll | One UP heartbeat |
 | A28 | SIGTERM during sleep/processing | Timely shutdown or recoverable journal; no partial publish |
 | A29 | Dry-run/status | No DB mutation, acquisition or health push |
-| A30 | Container build | Locked deps, Deno/EJS/FFmpeg available, nonroot, no exposed ports or named volumes |
+| A30 | Container build | Fresh Python dependency resolution, Deno/EJS/FFmpeg available, nonroot, no exposed ports or named volumes |
 | A31 | Invalid config/credentials | Clear failure, no secret output |
 | A32 | Cycle budget and retry | Bounded time; pending normal backlog not an error; retry state stays DOWN |
 | A33 | Reconciliation | Explicit auditable resolution; no accidental duplicate |

@@ -65,6 +65,8 @@ class Track:
     track: int | None = None
     track_total: int | None = None
     date: str | None = None
+    local_single_album: bool = False
+    video_artwork: bool = False
 
 
 def player(client, identifier: str) -> Row:
@@ -119,7 +121,61 @@ def resolve_alias(client, row: Row, duration: float) -> Row:
     return next(iter(matches.values()))
 
 
-def resolve(client, row: Row, *, resolve_videos: bool) -> Track | None:
+def video_thumbnails(details: Row) -> tuple[str, ...]:
+    thumbnails = mapping(details.get("thumbnail")).get("thumbnails")
+    pixels: dict[str, int] = {}
+    for item in thumbnails if isinstance(thumbnails, list) else []:
+        item = mapping(item)
+        width, height = number(item.get("width")), number(item.get("height"))
+        url = item.get("url")
+        if width and height and isinstance(url, str):
+            pixels[url] = max(pixels.get(url, 0), width * height)
+    return tuple(sorted(pixels, key=pixels.__getitem__, reverse=True))
+
+
+def approved_video(client, row: Row) -> Track:
+    identifier = row["videoId"]
+    details = player(client, identifier)
+    title = label(details.get("title")) or label(row.get("title"))
+    credit = label(details.get("author"))
+    credited_artists = artists(row.get("artists")) or ((credit,) if credit else ())
+    length = details.get("lengthSeconds")
+    duration = seconds(int(length)) if isinstance(length, str) and re.fullmatch(r"[0-9]{1,5}", length) else 0
+    duration = duration or seconds(row.get("duration_seconds"))
+    if not title or not duration:
+        raise Failure("approved_video_metadata_missing")
+    album = label(mapping(row.get("album")).get("name"))
+    artwork = video_thumbnails(details)
+    return Track(identifier, title, credited_artists, album or title,
+                 () if album else credited_artists, duration, artwork,
+                 local_single_album=not album, video_artwork=bool(artwork))
+
+
+# Catalog categorization and unavailable release metadata can be overridden
+# by the operator's Liked Music signal. Identity, duration and network errors
+# still fail through the usual validation and retry paths.
+LIKED_ORIGINAL_FALLBACK = {
+    "unsupported_catalog_type", "catalog_type_unknown", "omv_no_confident_match",
+    "omv_resolution_disabled", "omv_ambiguous", "omv_metadata_missing",
+    "omv_candidate_metadata_missing", "catalog_album_id_missing",
+    "catalog_required_metadata_missing", "catalog_square_artwork_missing",
+}
+
+
+def resolve(client, row: Row, *, resolve_videos: bool, approved: bool = False,
+            trusted: bool = False) -> Track | None:
+    if approved:
+        return None if row.get("non_music") is True else approved_video(client, row)
+    try:
+        track = resolve_catalog(client, row, resolve_videos=resolve_videos)
+    except Failure as error:
+        if not trusted or error.code not in LIKED_ORIGINAL_FALLBACK:
+            raise
+        track = None
+    return approved_video(client, row) if trusted and track is None else track
+
+
+def resolve_catalog(client, row: Row, *, resolve_videos: bool) -> Track | None:
     identifier = row["videoId"]
     if row.get("non_music") is True:
         return None

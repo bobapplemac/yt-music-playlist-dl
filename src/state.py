@@ -9,9 +9,12 @@ from typing import Any
 from common import Failure, utc
 from config import private
 
+REVIEWABLE = {"unsupported_catalog_type", "omv_no_confident_match"}
+
 SCHEMA = """
 CREATE TABLE playlists (
-    id TEXT PRIMARY KEY, initialized_at REAL NOT NULL, last_success_at REAL NOT NULL
+    id TEXT PRIMARY KEY, initialized_at REAL NOT NULL, last_success_at REAL NOT NULL,
+    baseline_complete INTEGER NOT NULL DEFAULT 1 CHECK (baseline_complete IN (0, 1))
 );
 CREATE TABLE observations (
     playlist_id TEXT NOT NULL REFERENCES playlists(id), original_id TEXT NOT NULL,
@@ -26,7 +29,7 @@ CREATE TABLE tracks (
     original_id TEXT PRIMARY KEY, canonical_id TEXT REFERENCES canonical_jobs(canonical_id),
     status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at REAL NOT NULL,
     last_error_code TEXT, first_seen_at REAL NOT NULL, updated_at REAL NOT NULL,
-    evidence TEXT NOT NULL
+    evidence TEXT NOT NULL, approved_video_at REAL
 );
 CREATE TABLE delivery_journal (
     delivery_id TEXT PRIMARY KEY REFERENCES canonical_jobs(delivery_id), phase TEXT NOT NULL,
@@ -59,8 +62,18 @@ class State:
             self.db.execute("PRAGMA journal_mode=DELETE")
             self.db.execute("PRAGMA synchronous=EXTRA")
         if version == 0 and (not readonly or not present):
-            self.db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nPRAGMA user_version=1;\nCOMMIT;")
-        elif version != 1:
+            self.db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nPRAGMA user_version=3;\nCOMMIT;")
+        elif version in (1, 2, 3):
+            if not readonly and version < 3:
+                with self.transaction():
+                    if version == 1:
+                        self.db.execute(
+                            "ALTER TABLE playlists ADD COLUMN baseline_complete INTEGER NOT NULL DEFAULT 1 "
+                            "CHECK (baseline_complete IN (0, 1))"
+                        )
+                    self.db.execute("ALTER TABLE tracks ADD COLUMN approved_video_at REAL")
+                    self.db.execute("PRAGMA user_version=3")
+        else:
             self.db.close()
             raise Failure("unsupported_state_schema_version", blocked=True)
 
@@ -89,14 +102,35 @@ class State:
         )}
         return [row for row in rows if row["videoId"] not in seen]
 
-    def snapshot(self, playlist: str, rows: list[dict[str, Any]], *, backfill: bool) -> int:
+    def _enqueue(self, row: dict[str, Any], now: float) -> int:
+        return self.db.execute(
+            """INSERT INTO tracks(original_id,status,next_attempt_at,first_seen_at,updated_at,evidence)
+               VALUES (?,'pending',?,?,?,?) ON CONFLICT(original_id) DO NOTHING""",
+            (row["videoId"], now, now, now, json.dumps(row, ensure_ascii=True)),
+        ).rowcount
+
+    def backfill_liked(self, rows: list[dict[str, Any]], limit: int) -> tuple[int, int]:
+        now = time.time()
+        with self.transaction():
+            baseline = {row[0] for row in self.db.execute(
+                "SELECT original_id FROM observations WHERE playlist_id='LM' AND disposition='baseline'"
+            )}
+            selected = [row for row in rows if row["videoId"] in baseline][:limit]
+            queued = sum(self._enqueue(row, now) for row in selected)
+        return len(selected), queued
+
+    def snapshot(self, playlist: str, rows: list[dict[str, Any]], *, backfill: bool,
+                 complete: bool = True) -> int:
         now = time.time()
         with self.transaction():
             queue = self.initialized(playlist) or backfill
+            if not complete and (playlist != "LM" or queue or not rows):
+                raise Failure("short_baseline_not_allowed")
             new = self.unseen(playlist, rows)
             self.db.execute(
-                "INSERT INTO playlists VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET last_success_at=excluded.last_success_at",
-                (playlist, now, now),
+                """INSERT INTO playlists(id,initialized_at,last_success_at,baseline_complete)
+                   VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET last_success_at=excluded.last_success_at""",
+                (playlist, now, now if complete else 0, complete),
             )
             for row in new:
                 identifier = row["videoId"]
@@ -105,11 +139,7 @@ class State:
                     (playlist, identifier, now, "eligible" if queue else "baseline"),
                 )
                 if queue:
-                    self.db.execute(
-                        """INSERT INTO tracks(original_id,status,next_attempt_at,first_seen_at,updated_at,evidence)
-                           VALUES (?,'pending',?,?,?,?) ON CONFLICT(original_id) DO NOTHING""",
-                        (identifier, now, now, now, json.dumps(row, ensure_ascii=True)),
-                    )
+                    self._enqueue(row, now)
             for row in rows:
                 # Later complete polls can fill missing evidence for durable work.
                 # NULL values never erase earlier catalog evidence.
@@ -120,6 +150,49 @@ class State:
                        WHERE original_id=? AND status='retry'""", (evidence, row["videoId"]),
                 )
             return len(new) if queue else 0
+
+    def approve_videos(self, identifiers: list[str]) -> int:
+        now = time.time()
+        approved = 0
+        with self.transaction():
+            for identifier in dict.fromkeys(identifiers):
+                row = self.track(identifier)
+                if row and row["approved_video_at"] is not None:
+                    continue
+                if (not row or row["status"] != "blocked" or row["last_error_code"] not in
+                        REVIEWABLE):
+                    raise Failure("video_not_eligible_for_approval")
+                self.db.execute(
+                    "UPDATE tracks SET approved_video_at=? WHERE original_id=?", (now, identifier),
+                )
+                self.transition(identifier, "pending")
+                approved += 1
+        return approved
+
+    def skip_videos(self, identifiers: list[str]) -> int:
+        now = time.time()
+        skipped = 0
+        with self.transaction():
+            for identifier in dict.fromkeys(identifiers):
+                row = self.track(identifier)
+                if row and row["status"] == "skipped":
+                    continue
+                if not row or row["status"] != "blocked" or row["last_error_code"] not in REVIEWABLE:
+                    raise Failure("video_not_eligible_for_skip")
+                self.transition(identifier, "skipped", code=row["last_error_code"])
+                self.db.execute(
+                    "INSERT INTO reconciliation(delivery_id,action,at) VALUES (?,'skip-video',?)",
+                    (identifier, now),
+                )
+                skipped += 1
+        return skipped
+
+    def liked_as_new(self, identifier: str) -> bool:
+        return self.db.execute(
+            """SELECT 1 FROM observations
+               WHERE playlist_id='LM' AND original_id=? AND disposition='eligible'""",
+            (identifier,),
+        ).fetchone() is not None
 
     def due(self) -> list[sqlite3.Row]:
         return self.db.execute(
@@ -155,15 +228,20 @@ class State:
             return status
 
     def counts(self) -> dict[str, int]:
-        statuses = ("pending", "retry", "blocked", "uncertain_delivery", "delivered", "ignored_non_music")
+        statuses = ("pending", "retry", "blocked", "uncertain_delivery", "delivered", "ignored_non_music", "skipped")
         result = dict.fromkeys(statuses, 0)
         result.update(self.db.execute("SELECT status,count(*) FROM tracks GROUP BY status"))
         return result
 
     def summary(self, configured: tuple[str, ...]) -> dict[str, Any]:
-        playlists = {identifier: {"initialized_at": None, "last_success_at": None} for identifier in configured}
+        unset = {"initialized_at": None, "last_success_at": None, "baseline_complete": None}
+        playlists = {identifier: unset for identifier in configured}
         for row in self.db.execute("SELECT * FROM playlists ORDER BY id"):
-            playlists[row["id"]] = {key: utc(row[key]) for key in ("initialized_at", "last_success_at")}
+            playlists[row["id"]] = {
+                "initialized_at": utc(row["initialized_at"]),
+                "last_success_at": utc(row["last_success_at"] or None),
+                "baseline_complete": bool(dict(row).get("baseline_complete", True)),
+            }
         latest = self.db.execute("SELECT outcome,push,at FROM health").fetchone()
         return {
             "playlists": playlists, "tracks": self.counts(),
