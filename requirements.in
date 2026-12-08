@@ -1,0 +1,7 @@
+# Resolve compatible versions and hashes in Phase 0; do not use this as a production lock.
+ytmusicapi
+yt-dlp[default]
+yt-dlp-ejs
+mutagen
+requests
+Pillow

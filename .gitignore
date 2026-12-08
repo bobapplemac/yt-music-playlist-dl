@@ -1,0 +1,12 @@
+/config.env
+/.env
+/data/
+/output/
+/.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+*.db*
+*browser.json
+*oauth.json
+*cookies.txt
