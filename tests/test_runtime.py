@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from common import Failure, Interrupted
 from runtime import BudgetSpent, Runtime
-from source import playlist_snapshot, snapshot_rows
+from source import liked_baseline, playlist_snapshot, snapshot_rows
 from test_discovery import song
 
 
@@ -62,6 +62,21 @@ class UpstreamShapeTests(unittest.TestCase):
         with self.assertRaisesRegex(Failure, "playlist_continuation_incomplete"):
             playlist_snapshot(fixture, "LM", None)
 
+    def test_short_liked_baseline_accepts_only_a_nonempty_count_shortfall(self):
+        fixture = PlaylistFixture([[renderer(0)]])
+        with patch("source.playlist_rows", return_value=([song(0)], True)):
+            with self.assertRaisesRegex(Failure, "playlist_count_short"):
+                playlist_snapshot(fixture, "LM", None)
+            with self.assertRaisesRegex(Failure, "playlist_count_short"):
+                playlist_snapshot(fixture, "PLfixture", None)
+            self.assertEqual(liked_baseline(fixture), ([song(0)], False))
+        with patch("source.playlist_rows", return_value=([], True)):
+            with self.assertRaisesRegex(Failure, "playlist_count_short"):
+                liked_baseline(fixture)
+        broken = PlaylistFixture([[renderer(0), cursor(1)], []])
+        with self.assertRaisesRegex(Failure, "playlist_continuation_incomplete"):
+            liked_baseline(broken)
+
     def test_A03_raw_empty_and_deleted_row(self):
         self.assertEqual(playlist_snapshot(PlaylistFixture([[]]), "LM", None), [])
         deleted = {"musicResponsiveListItemRenderer": {
@@ -104,6 +119,16 @@ class HardDeadlineTests(unittest.TestCase):
             with self.assertRaises(BudgetSpent):
                 self.runtime.call("fixture", None, started + 0.2)
             self.assertLess(time.monotonic() - started, 2)
+
+    def test_slow_worker_invokes_progress_during_wait(self):
+        response = '{"ok": true, "value": 7}'
+        self.worker.write_text(f"import time\ntime.sleep(0.4)\nprint({response!r})\n")
+        notices = []
+        with patch("runtime.__file__", str(self.worker.with_name("runtime.py"))):
+            self.assertEqual(self.runtime.call(
+                "fixture", None, time.monotonic() + 5, on_wait=lambda: notices.append(True)
+            ), 7)
+        self.assertTrue(notices)
 
     def test_A28_stop_interrupts_bounded_worker(self):
         signal = Timer(0.15, self.stop.set)

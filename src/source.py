@@ -124,7 +124,7 @@ def music_client(config: "Config") -> "YTMusic":
         raise Failure("playlist_credentials_invalid", defer="playlist") from None
 
 
-def playlist_snapshot(client: "YTMusic", playlist: str, limit: int | None) -> list[Row]:
+def playlist_rows(client: "YTMusic", playlist: str, limit: int | None) -> tuple[list[Row], bool]:
     from ytmusicapi.continuations import get_continuation_token
     from ytmusicapi.navigation import (
         CONTENT, EDITABLE_PLAYLIST_DETAIL_HEADER, HEADER, PAGE_TYPE, PLAYLIST_ID,
@@ -173,6 +173,19 @@ def playlist_snapshot(client: "YTMusic", playlist: str, limit: int | None) -> li
     rows = strict_pages(shelf, lambda token: browse({"continuation": token}), parse,
                         get_continuation_token, limit)
     expected = meta.get("trackCount")
-    if type(expected) is int and expected > len(rows) and (limit is None or len(rows) < limit):
+    short = type(expected) is int and expected > len(rows) and (limit is None or len(rows) < limit)
+    return rows, short
+
+
+def playlist_snapshot(client: "YTMusic", playlist: str, limit: int | None) -> list[Row]:
+    rows, short = playlist_rows(client, playlist, limit)
+    if short:
         raise Failure("playlist_count_short")
     return rows
+
+
+def liked_baseline(client: "YTMusic") -> tuple[list[Row], bool]:
+    rows, short = playlist_rows(client, "LM", None)
+    if short and not rows:
+        raise Failure("playlist_count_short")
+    return rows, not short

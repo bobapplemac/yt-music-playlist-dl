@@ -24,13 +24,16 @@ class OfflineAdapter(FixtureAdapter):
             while not (ROOT / "unblock").exists() and time.monotonic() < deadline:
                 time.sleep(0.01)
 
-    def acquire(self, track, job, deadline):
+    def liked_baseline(self, deadline):
+        return [{"videoId": AUDIO}], False
+
+    def acquire(self, track, job, deadline, *, on_wait=None):
         if MODE == "processing":
             (job / "artifact.m4a").write_bytes(b"incomplete fixture")
             (ROOT / "processing").touch()
             self.stop.wait(10)
             raise Interrupted
-        return super().acquire(track, job, deadline)
+        return super().acquire(track, job, deadline, on_wait=on_wait)
 
     def push(self, up, message, elapsed, deadline):
         with (ROOT / "pushed").open("a") as stream:

@@ -7,6 +7,7 @@ import sqlite3
 import sys
 import termios
 import time
+import tty
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Event
@@ -30,17 +31,49 @@ def cli(argv: list[str] | None) -> argparse.Namespace:
         "init": "baseline new playlists", "auth": "configure browser authentication",
         "test-auth": "check local dependencies and read one private Liked Music row",
         "status": "show read-only state", "dry-run": "discover without persisting or acquiring",
+        "backfill-liked": "queue up to 100 recent Liked Music baseline entries",
     }.items():
-        commands.add_parser(name, help=help_text)
+        command = commands.add_parser(name, help=help_text)
+        if name == "init":
+            command.add_argument(
+                "--allow-short-liked-baseline", action="store_true",
+                help="explicitly accept a Liked Music count shortfall after all cursor pages are read",
+            )
+    approve = commands.add_parser("approve-video", help="queue specific blocked videos for original audio")
+    approve.add_argument("video_ids", metavar="VIDEO_ID", nargs="+")
+    skip = commands.add_parser("skip-video", help="skip specific catalog blocks while retaining their history")
+    skip.add_argument("video_ids", metavar="VIDEO_ID", nargs="+")
     reconcile = commands.add_parser("reconcile", help="explicitly resolve a blocked or uncertain delivery")
     reconcile.add_argument("delivery_id")
     action = reconcile.add_mutually_exclusive_group(required=True)
     action.add_argument("--mark-delivered", action="store_true")
     action.add_argument("--retry", action="store_true")
     arguments = parser.parse_args(argv)
+    if arguments.command in {"approve-video", "skip-video"} and not all(map(video_id, arguments.video_ids)):
+        parser.error("invalid video ID")
     if arguments.command == "reconcile" and not video_id(arguments.delivery_id):
         parser.error("invalid delivery ID")
     return arguments
+
+
+def read_browser_paste(fd: int) -> tuple[str, bool]:
+    start, end = b"\x1b[200~", b"\x1b[201~"
+    data = bytearray()
+    bracketed = False
+    while True:
+        character = os.read(fd, 1)
+        if character in (b"", b"\x04"):
+            raise Interrupted
+        data.extend(character)
+        if not bracketed and data == start:
+            data.clear()
+            bracketed = True
+        elif bracketed and data.endswith(end):
+            return data[:-len(end)].decode().strip(), True
+        elif not bracketed and data.endswith(b"\n\n"):
+            return data.decode().strip(), False
+        if len(data) > 64 * 1024:
+            raise Failure("browser_header_paste_too_large")
 
 
 def setup_auth(config: Config) -> None:
@@ -54,19 +87,48 @@ def setup_auth(config: Config) -> None:
         raise ConfigError("provision the credential parent directory")
     fd = sys.stdin.fileno()
     attrs = termios.tcgetattr(fd)
-    silent = termios.tcgetattr(fd)
-    silent[3] &= ~termios.ECHO
     try:
-        termios.tcsetattr(fd, termios.TCSAFLUSH, silent)
-        headers = json.loads(ytmusicapi.setup())
+        tty.setcbreak(fd, termios.TCSAFLUSH)
+        print("\x1b[?2004h", end="")
+        print(
+            "Copy Request Headers from a signed-in YouTube Music request.\n"
+            "1. Open music.youtube.com, then open DevTools > Network and filter for browse.\n"
+            "2. Click Library or reload. Select a 200 POST to music.youtube.com named browse.\n"
+            "3. Firefox: right-click the request and choose Copy > Copy Request Headers.\n"
+            "   Chrome/Edge: open Headers > Request Headers > view source and copy that block.\n"
+            "4. Paste here. The terminal hides the values and reports which required headers it finds.\n"
+            "   If the receipt does not appear, press Enter on a blank line. Ctrl+C cancels.",
+            flush=True,
+        )
+        raw_headers, confirm = read_browser_paste(fd)
+        fields = {name.lower().strip() for line in raw_headers.splitlines()
+                  if (name := line.partition(":")[0]) and ":" in line}
+        required = ("authorization", "cookie", "x-goog-authuser")
+        missing = [name for name in required if name not in fields]
+        if not fields.intersection({"origin", "x-origin"}):
+            missing.append("origin or x-origin")
+        if missing:
+            print(f"Paste received. Missing required headers: {', '.join(missing)}.")
+            raise Failure("browser_headers_incomplete")
+        headers = json.loads(ytmusicapi.setup(headers_raw=raw_headers))
+        normalized = {key.lower(): value for key, value in headers.items()}
+        if (not normalized.get("authorization", "").startswith("SAPISIDHASH ")
+                or "__Secure-3PAPISID=" not in normalized.get("cookie", "")):
+            print("Paste received. The authorization or cookie value does not match a signed-in request.")
+            raise Failure("browser_headers_incomplete")
+        print("Paste received. Found authorization, cookie, x-goog-authuser, and origin.", flush=True)
+        if confirm:
+            print("Press Enter to save, or Ctrl+C to cancel.", flush=True)
+            while (character := os.read(fd, 1)) != b"\n":
+                if character in (b"", b"\x04"):
+                    raise Interrupted
+    except (Failure, Interrupted):
+        raise
     except Exception:
         raise Failure("browser_header_setup_failed") from None
     finally:
-        termios.tcsetattr(fd, termios.TCSANOW, attrs)
-    normalized = {key.lower(): value for key, value in headers.items()}
-    if (not normalized.get("authorization", "").startswith("SAPISIDHASH ")
-            or "__Secure-3PAPISID=" not in normalized.get("cookie", "")):
-        raise Failure("browser_headers_incomplete")
+        termios.tcsetattr(fd, termios.TCSAFLUSH, attrs)
+        print("\x1b[?2004l", end="", flush=True)
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=config.auth_file.parent, delete=False) as stream:
         temporary = Path(stream.name)
         try:
@@ -126,8 +188,24 @@ def dispatch(args: argparse.Namespace, config: Config, runtime: Runtime, stop: E
             return 0
         with State(config.database) as state:
             if action == "init":
-                success, _ = discover(config, state, runtime, deadline, stop, initialize=True)
+                success, _ = discover(config, state, runtime, deadline, stop, initialize=True,
+                                      allow_short_liked=args.allow_short_liked_baseline)
                 return 0 if success else 1
+            if action == "backfill-liked":
+                if "LM" not in config.playlists or not state.initialized("LM"):
+                    raise Failure("liked_baseline_required")
+                # Read beyond the first window so repeats and newly liked IDs
+                # don't displace baseline entries from the requested batch.
+                rows, _ = snapshot_rows(runtime.snapshot("LM", 200, deadline), 200)
+                selected, queued = state.backfill_liked(rows, 100)
+                print(json.dumps({"selected": selected, "queued": queued, "already_tracked": selected - queued}))
+                return 0
+            if action == "approve-video":
+                print(json.dumps({"approved_and_queued": state.approve_videos(args.video_ids)}))
+                return 0
+            if action == "skip-video":
+                print(json.dumps({"skipped": state.skip_videos(args.video_ids)}))
+                return 0
             if action == "reconcile":
                 if args.retry:
                     validate_output(config)

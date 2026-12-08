@@ -17,11 +17,22 @@ Point DroppedNeedle's drop-import watcher at the import directory only. The serv
 
 ## Authentication and playlist configuration
 
-Use browser headers from an authenticated YouTube Music POST. Run `docker compose run --rm yt-music-playlist-dl auth` in a terminal and follow the prompt. Paste the headers locally and finish with Ctrl-D. Terminal echo is disabled while reading. Keep the generated file under `/data` with mode `0600`. Replace it the same way when credentials expire. Use the account picker in your browser to select the intended account before copying the headers. [ytmusicapi browser authentication](https://ytmusicapi.readthedocs.io/en/stable/setup/browser.html)
+Run `docker compose run --rm yt-music-playlist-dl auth` in a terminal. Use the browser account you want the service to watch.
+
+1. Sign in to YouTube Music. Open Developer Tools, select **Network**, and filter for `browse`.
+2. Click **Library** or reload. Select a successful `200` **POST** named `browse` on `music.youtube.com`.
+3. In Firefox, right-click that request and choose **Copy → Copy Request Headers**. In Chrome or Edge, open **Headers → Request Headers → view source** and copy the raw block. Include `authorization`, `cookie`, `x-goog-authuser`, and `origin` or `x-origin`.
+4. Paste the raw headers into the local `auth` prompt. It displays which required headers it found and keeps their values hidden. Press **Enter** to save. If your terminal does not show a receipt after pasting, press **Enter** on a blank line to finish the paste. Use **Ctrl+C** to cancel.
+
+The generated file is stored under `/data` with mode `0600`. Repeat the same procedure when credentials expire. [ytmusicapi browser authentication](https://ytmusicapi.readthedocs.io/en/stable/setup/browser.html)
 
 This implementation uses manual browser authentication. Cookie export for yt-dlp is separate and optional. If present, the Netscape-format cookie file at `YTDLP_COOKIE_FILE` must be private and owned by the service UID. The worker uses a disposable copy for each job. `test-auth` checks FFmpeg, FFprobe, Deno, the pinned EJS package and a private Liked Music response. Media access remains untested by this command.
 
-Boolean values are `true` or `false`. List one or more IDs or YouTube/YouTube Music HTTPS playlist URLs separated by commas. Regular playlists always use full snapshots. Liked Music first initializes from all pages, then polls the first `LIKED_MUSIC_LIMIT` rows, up to 100. During outages or bursts, likes outside the window can be missed. Set `BACKFILL_EXISTING=true` before adding a new playlist only if the existing items should be eligible. `init` always baselines new playlists. Removing a playlist from configuration preserves its history. Recreating the container after configuration changes preserves state when the same data bind is used.
+Boolean values are `true` or `false`. List one or more IDs or YouTube/YouTube Music HTTPS playlist URLs separated by commas. Regular playlists always use full snapshots. Liked Music first initializes from all pages, then polls the first `LIKED_MUSIC_LIMIT` rows, up to 100. During outages or bursts, likes outside the window can be missed. Set `BACKFILL_EXISTING=true` before adding a new playlist only if the existing items should be eligible. `init` always baselines new playlists.
+
+If Liked Music supplies a nonempty set of pages but stops before the count in its header, normal initialization fails. To explicitly accept the available rows as a one-time baseline, run `init --allow-short-liked-baseline`. This option applies only to new Liked Music state. It still rejects missing or malformed continuation pages. Status records `baseline_complete=false` and the next poll uses the usual recent window. An older item outside the baseline can become eligible if it reappears in that window.
+
+Removing a playlist from configuration preserves its history. Recreating the container after configuration changes preserves state when the same data bind is used.
 
 ## Commands and monitoring
 
@@ -30,6 +41,9 @@ Boolean values are `true` or `false`. List one or more IDs or YouTube/YouTube Mu
 | `run` | Poll continuously, sleeping for `POLL_INTERVAL` after each cycle |
 | `sync` | Perform one polling and delivery cycle |
 | `init` | Baseline each new playlist without media acquisition or a health push |
+| `backfill-liked` | Queue up to 100 of the most recent baseline IDs from the latest 200 Liked Music rows |
+| `approve-video VIDEO_ID [VIDEO_ID ...]` | Queue selected blocked videos for original audio |
+| `skip-video VIDEO_ID [VIDEO_ID ...]` | Mark selected catalog blocks skipped and preserve their reason and history |
 | `auth` | Write private browser credentials interactively |
 | `test-auth` | Check local dependencies and private playlist access |
 | `dry-run` | Print the unseen IDs and proposed disposition without writing state or acquiring |
@@ -41,7 +55,13 @@ Exit codes are 0 for success, 1 for operational failure, 2 for configuration or 
 
 Create a Kuma **Push** monitor with a heartbeat interval of **1800 seconds**. With the default 300-second sleep and 900-second cycle budget, consecutive pushes can be up to about 1200 seconds apart. Leave **Retries** and **Resend Notification** at `0` for an immediate missed-heartbeat alert without recurring reminders. Leave **Upside Down Mode** unchecked and enable the notification channels you want.
 
-Set `KUMA_ENABLED=true` and `KUMA_PUSH_URL` to the generated HTTPS URL in your private `config.env`. The service sets `status`, `msg`, and `ping` on each push. Reset the token before using a URL whose token appeared in a screenshot or was otherwise shared. Loopback HTTP is available for trusted local tests when explicitly enabled. Each enabled `run` or `sync` cycle attempts one push and records any push failure alongside the original outcome. Check for the first heartbeat after a cycle completes. Use a disposable monitor to verify DOWN and recovery.
+Set `KUMA_ENABLED=true` and `KUMA_PUSH_URL` to the generated HTTPS URL in your private `config.env`. The service sets `status`, `msg`, and `ping` on each push. Reset the token before using a URL whose token appeared in a screenshot or was otherwise shared. Loopback HTTP is available for trusted local tests when explicitly enabled. Each enabled `run` or `sync` cycle attempts one final push and records any failure alongside the original outcome. During a long download batch, progress pushes include the current queue and use the same DOWN rules. They default to every 120 seconds. Set `KUMA_PROGRESS_INTERVAL_SECONDS=0` to disable them. Check for the first heartbeat after a cycle completes. Use a disposable monitor to verify DOWN and recovery.
+
+`backfill-liked` preserves observations and delivery history and skips existing jobs. The regular worker processes the queue. The command itself does not acquire media or push health.
+
+`approve-video` is for explicit review of uploaded content or music videos without a confident catalog audio match. It queues the original video, preserves identity and duration checks, and uses the original video’s YouTube Music thumbnail for embedded cover art when offered. The video thumbnail retains its aspect ratio. If YouTube supplies no album, the track title and credited artist form a local single-release album. The custom album-source tag identifies this fallback. Approve only media you are authorized to download.
+
+When Liked Music itself is your download-intent signal, set `TRUST_LIKED_MUSIC=true`. New LM likes can use the original audio if ordinary catalog classification or matching would reject them. This applies to new LM observations and does not opt baseline backfill or other playlists into the policy. Only enable this for likes you are authorized to download. `skip-video` records an operator decision without deleting history or counting the skipped track as a Kuma failure.
 
 Pending backlog alone can remain UP. Retries, blocked or uncertain work, and failed snapshots keep the result DOWN. Retries use capped exponential delay. An auth or rate-limit error defers additional work on the affected source until a later cycle. External operations are time-limited. Signals interrupt blocking runtime workers and prevent new jobs. Filesystem calls in an unresponsive kernel mount may still outlive the userspace deadline.
 
@@ -58,11 +78,10 @@ Always retain the original downstream file when testing upgrade eligibility. If 
 
 ## Build and test
 
-Docker uses pinned Debian and Deno image digests, Debian archive indexes dated `20261207T000000Z`, and a Python wheel lock with hashes. Refresh these deliberately. Review the pinned ytmusicapi playlist and catalog shapes and confirm yt-dlp's EJS requirement and Deno version. Update image digests and the Debian snapshot, regenerate the lock with Python 3.13, rebuild, rerun the offline suite, and repeat relevant authorized deployment checks. The build uses the public package and image registries. Test execution requires no network.
+The image uses the pinned Debian and Deno bases and Debian indexes dated `20261207T000000Z`. Python packages resolve from `requirements.in` at build time using compatible wheels. Compose disables the build cache so a normal build fetches current dependencies. For a direct Docker build, use `--no-cache`. The [validated lock](requirements-validated.lock) records an earlier tested set and can be used as a reference when diagnosing a dependency regression. Review upstream playlist, catalog, and EJS compatibility when resolved versions change. The build uses public package and image registries. Test execution requires no network.
 
 ```sh
-uv pip compile --python-version 3.13 --generate-hashes --upgrade requirements.in -o requirements.lock
-docker build -t yt-music-playlist-dl:local .
+docker build --no-cache -t yt-music-playlist-dl:local .
 docker run --rm --network none \
   --mount "type=bind,source=$PWD/tests,target=/app/tests,readonly" \
   --env PYTHONPATH=/app --entrypoint python yt-music-playlist-dl:local \
@@ -70,6 +89,6 @@ docker run --rm --network none \
 sh tests/container_smoke.sh
 ```
 
-For development without Docker, install the hash lock in a Python 3.13 virtualenv and put FFmpeg, FFprobe and Deno 2.6 or later on PATH. Run `PYTHONPATH=src python -m unittest discover -s tests -v`.
+For development without Docker, install `requirements.in` in a Python 3.13 virtualenv and put FFmpeg, FFprobe and Deno 2.6 or later on PATH. Run `PYTHONPATH=src python -m unittest discover -s tests -v`.
 
 Back up the SQLite file with SQLite's backup API or stop the service before a filesystem copy. Keep credentials separate from backups unless the backup destination is authorized for secrets. A stopped state directory can be restored with its original owner and modes. Preserve the state on updates. For an intentional reset, make a backup and use a fresh data directory. Backfill against existing library contents can create duplicates.

@@ -33,14 +33,17 @@ def dependencies() -> None:
 def dispatch(operation: str, config: Config, payload: Any) -> Any:
     if operation == "dependencies":
         return dependencies()
-    if operation in {"snapshot", "catalog"}:
-        from source import music_client, playlist_snapshot
+    if operation in {"snapshot", "liked_baseline", "catalog"}:
+        from source import liked_baseline, music_client, playlist_snapshot
         client = music_client(config)
         with client:
+            if operation == "liked_baseline":
+                return liked_baseline(client)
             if operation == "snapshot":
                 return playlist_snapshot(client, *payload)
             from catalog import resolve
-            track = resolve(client, payload, resolve_videos=config.resolve_videos)
+            row, approved, trusted = payload
+            track = resolve(client, row, resolve_videos=config.resolve_videos, approved=approved, trusted=trusted)
             return asdict(track) if track else None
     if operation == "media":
         from acquisition import download
@@ -52,9 +55,12 @@ def dispatch(operation: str, config: Config, payload: Any) -> Any:
         job = Path(directory)
         if job.parent != config.staging or job.resolve() != job or not job.is_dir():
             raise Failure("media_work_dir_invalid")
-        cover, edge = fetch(track.artwork)
+        cover, dimensions = (
+            fetch(track.artwork, video_id=track.canonical if track.video_artwork else None)
+            if track.artwork else (None, (0, 0))
+        )
         source = download(config, track.canonical, job)
-        path, codec, bitrate = process(source, job, track, cover, edge, mode=config.audio_mode,
+        path, codec, bitrate = process(source, job, track, cover, dimensions, mode=config.audio_mode,
                                        bitrate=config.mp3_bitrate)
         return [path.name, codec, bitrate]
     if operation == "health":

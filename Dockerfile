@@ -16,8 +16,9 @@ RUN rm /etc/apt/sources.list.d/debian.sources \
 RUN python3 -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH" PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 HOME=/tmp
 WORKDIR /app
-COPY requirements.lock .
-RUN pip install --disable-pip-version-check --no-cache-dir --only-binary=:all: --require-hashes -r requirements.lock
+COPY requirements.in .
+RUN pip install --disable-pip-version-check --no-cache-dir --only-binary=:all: -r requirements.in \
+    && pip check
 COPY src/ /app/
 USER 1000:1000
 ENTRYPOINT ["python", "/app/main.py"]
