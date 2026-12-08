@@ -8,8 +8,16 @@ services:
     user: "${PUID:-1000}:${PGID:-1000}"
     env_file: [config.env]
     volumes:
-      - ./data:/data
-      - ./output:/output
+      - type: bind
+        source: ./data
+        target: /data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./output
+        target: /output
+        bind:
+          create_host_path: false
     security_opt:
       - no-new-privileges:true
     cap_drop: [ALL]

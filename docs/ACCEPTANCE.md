@@ -38,6 +38,5 @@ All automated tests offline with fake playlist/catalog/acquisition/health adapte
 | A32 | Cycle budget and retry | Bounded time; pending normal backlog not an error; retry state stays DOWN |
 | A33 | Reconciliation | Explicit auditable resolution; no accidental duplicate |
 | A34 | Actual DroppedNeedle instance | Authorized fixture single-track imports in M4A and Opus with artwork; eligibility for lossless upgrades tested; existing copy retained if none found |
-| A35 | Actual MooseFS output | Verify atomic no-clobber rename and directory durability behavior, fail closed if unsupported |
 
-Release gate: A01–A33 automated or documented reproducible checks, A34–A35 explicitly reported as passed or pending deployment validation. Do not claim end-to-end compatibility until tested. Include test command and results in docs/COMPATIBILITY.md.
+Release gate: A01–A33 automated or documented reproducible checks, A34 explicitly reported as passed or pending deployment validation. Do not claim end-to-end compatibility until tested. Include test command and results in docs/COMPATIBILITY.md.

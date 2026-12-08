@@ -1,0 +1,75 @@
+# Compatibility and release evidence
+
+Development used public dependency registries and upstream documentation. No account, production storage, media, or monitoring endpoint was contacted.
+
+## Phase 0
+
+- The Python 3.13 hash lock resolves ytmusicapi 1.12.4, yt-dlp 2026.12.6, EJS 0.9.0, Mutagen 1.48.1, Requests 2.34.2, and Pillow 13.0.0. The installed yt-dlp wheel declares an exact EJS 0.9.0 dependency for the default extra. Its Python options use a dictionary for `js_runtimes`, and `remote_components=[]` disables remote solver fetches. Upstream documents Deno 2.3 or newer, and the EJS project currently lists 2.6 or newer. [yt-dlp EJS](https://github.com/yt-dlp/yt-dlp/wiki/EJS) · [EJS project](https://github.com/yt-dlp/ejs)
+- Registry digests were verified with Docker pull. Debian 13 slim uses `sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0`. Deno 2.6.0 uses `sha256:e76562c56fbcbda664e9ca7dce0a934496401fe78c0f64d03f76b9b62b3064b8`.
+- Inspected the locked ytmusicapi wheel's `mixins/playlists.py`, `parsers/playlists.py` and `continuations.py`. `get_liked_songs` authenticates and delegates to `get_playlist("LM", limit)`. `None` requests all rows, but the parser can stop on a missing/malformed continuation, and the normal limit is passed to the continuation loop after the first page. Header counts cannot independently establish completeness. The application uses the pinned request and row parser with explicit cursor and page validation. It preserves response order and caps LM after 100 rows by default. Live newest-first ordering remains unverified. More than 100 new likes between cycles can escape discovery. [ytmusicapi release](https://pypi.org/project/ytmusicapi/1.12.4/)
+- Inspected the wheel's `mixins/browsing.py`, `parsers/search.py`, and `models/content/enums.py`. Playlist and search rows expose `videoType` when available. Player lookup exposes `videoDetails.videoId`, `lengthSeconds`, and can expose `musicVideoType`. ATV and OMV are official audio and video evidence respectively. UGC is not conclusive nonmusic evidence. The playlist row parser recognizes `MUSIC_PAGE_TYPE_NON_MUSIC_AUDIO_TRACK_PAGE` for items such as podcast episodes. `get_album` exposes album artists, thumbnails, year, and track rows with number and duration. The pinned parser can fill empty row artists from album artists, so catalog track credits take precedence. The inspected shape gives no reliable disc number or disc total.
+- Mutagen supports MP4 cover atoms, ID3 APIC and Vorbis picture blocks. The DroppedNeedle documentation lists M4A and Opus support and describes FLAC/MP3 acquisition tiers. Flat single-track import, native-format upgrade eligibility, and retention on failed upgrade require an authorized instance test. [Mutagen](https://mutagen.readthedocs.io/en/latest/) · [DroppedNeedle library](https://droppedneedle.com/docs/library) · [DroppedNeedle downloads](https://www.droppedneedle.com/docs/downloads)
+- Kuma's push router reads `status`, `msg` and `ping` from the query and sends JSON containing `ok`. An explicit `down` bypasses its retry logic in the inspected upstream source. [Kuma router](https://github.com/louislam/uptime-kuma/blob/master/server/routers/api-router.js)
+- Linux no-clobber publication requires `renameat2(RENAME_NOREPLACE)` and cross-directory rename on the same mounted filesystem. The deployment must provision both siblings, and each worker cycle probes the actual directories. [Linux rename manual](https://man7.org/linux/man-pages/man2/rename.2.html)
+
+## Executed verification
+
+Verified on Linux amd64 on December 7, 2026 (America/New_York). The initial filesystem probe verified successful cross-directory file rename, preservation of an existing destination, and directory fsync. Generated tones and square synthetic artwork later verified the complete tag, probe and decode pipeline. The EJS test compared the packaged core and library SHA3-512 hashes with yt-dlp's expected hashes and loaded both in Deno with network and npm imports disabled.
+
+The build used the signed Debian indexes at archive timestamp `20261207T000000Z`. The resulting image contained Python 3.13.5 (Debian `python3.13` package `3.13.5-2+deb13u5`), FFmpeg/FFprobe `7:7.1.6-0+deb13u1`, CA certificates `20250419+deb13u1`, and Deno 2.6.0. Docker Engine 26.1.5 and Compose 2.39.4 were used. `pip check` reported no broken requirements. [Debian snapshots](https://snapshot.debian.org/)
+
+| Command | Observed result |
+|---|---|
+| `PYTHONPATH=src python -m unittest discover -s tests -q` with locked dependencies and verified FFmpeg/Deno on PATH | 42 passed |
+| `docker build -t yt-music-playlist-dl:local .` | Built successfully, image ID `sha256:b8cf6a4680a2a32ef4a1367d126d6e3df73e3af23c0f798bf2c63eacea36fcda` |
+| `docker run --rm --network none --mount "type=bind,source=$PWD/tests,target=/app/tests,readonly" --env PYTHONPATH=/app --entrypoint python yt-music-playlist-dl:local -m unittest discover -s /app/tests -v` | 42 passed with network disabled |
+| `sh tests/container_smoke.sh` with the verified standalone Compose binary selected through `DOCKER_COMPOSE_BIN` | Passed with temporary bind sources and network disabled. Verified non-root configuration, init, capability drop, no published ports or named volumes, refusal to create a missing source, file rename and directory fsync, and 0600 SQLite state surviving separate containers |
+
+## Acceptance results
+
+| Gate | Result | Evidence |
+|---|---|---|
+| A01 | Pass | Synthetic raw pages returned all 175 rows for baseline and exactly the first 100 on a normal LM poll |
+| A02 | Pass | Malformed continuation and injected transaction failure left zero baseline rows and no initialized marker |
+| A03 | Pass | An empty raw shelf initialized normally and a subsequent addition queued |
+| A04 | Pass | Database reopen and separate Compose containers retained state. Alias restart produced one acquisition |
+| A05 | Pass | Regular append beyond item 100 was detected and reorder produced no duplicate |
+| A06 | Pass | Per-playlist baseline did not suppress a new addition elsewhere. Shared IDs produced one job |
+| A07 | Pass | Backfill queued existing items on a new playlist while preserving prior baseline |
+| A08 | Pass | Removal and readdition preserved baseline suppression and pending work |
+| A09 | Pass | A retrying job remained due after it aged out of the LM window |
+| A10 | Pass | Structured nonmusic evidence ignored, ATV resolved, ambiguous OMV blocked, and missing type retried |
+| A11 | Pass | Artist identity, version and duration checks guarded OMV resolution. ATV and OMV shared one handoff |
+| A12 | Pass | Compilation album artist, multiple track artists, track number, total and year round-tripped |
+| A13 | Pass | AAC, Opus, MP3, FLAC and Vorbis fixture codecs and artwork round-tripped. WebM Opus became Ogg Opus |
+| A14 | Pass | Explicit MP3 mode and unsupported PCM generated 320 kbps MP3. Native fixtures stayed native |
+| A15 | Pass | Bad artwork, corrupt audio and duration mismatch rejected. Failed acquisition left import empty and recorded a retry |
+| A16 | Pass | Hostile metadata produced a bounded filename. Untrusted artwork hosts were rejected and subprocess arguments were never shell-interpolated |
+| A17 | Pass | The local import directory contained no stage file. Atomic publication exposed the complete 0640 artifact |
+| A18 | Pass | Missing mount paths and injected EXDEV, permission and unsupported-rename failures stopped work. Compose rejected a missing bind source |
+| A19 | Pass | A matching prepared stage published after restart |
+| A20 | Pass | Injected crash after rename left a matching final file which recovered without reacquisition |
+| A21 | Pass | Removing the published file before state commit led to uncertain delivery and DOWN without another publication |
+| A22 | Pass | A destination conflict preserved both the existing file and staged artifact |
+| A23 | Pass | Concurrent CLI sync returned exit 3 while the first process held the lock. Only the lock holder attempted a heartbeat |
+| A24 | Pass | The successful job committed in a mixed cycle with one DOWN. Unavailable state also produced one DOWN |
+| A25 | Pass | Injected auth and rate-limit errors deferred additional related work and sent DOWN |
+| A26 | Pass | Failed mock push left the original outcome and committed state intact. Sync returned nonzero without logging the token |
+| A27 | Pass | Empty successful cycle sent one mock UP. Push URL generation preserved other query parameters |
+| A28 | Pass | SIGTERM woke the CLI during sleep and interrupted work without partial publication. Runtime child cancellation was also exercised |
+| A29 | Pass | Status and dry-run left fresh and existing DB state unchanged and made no acquisition or push |
+| A30 | Pass | Hash-locked build, dependency and EJS load checks, offline suite and Compose smoke passed on Linux amd64 |
+| A31 | Pass | Invalid configuration and synthetic invalid browser headers failed without printing the credential value |
+| A32 | Pass | A real subprocess hit the cycle deadline. Normal backlog stayed UP, exponential retry was capped, and unresolved retries stayed DOWN |
+| A33 | Pass | Reconciliation required an explicit action, rejected retry over a conflict, reused a valid stage and audited both retry and mark-delivered |
+| A34 | Pending | No authorized DroppedNeedle instance was used |
+
+## Release checklist
+
+- [x] Pass A01–A33 offline or with the reproducible container and Compose checks above.
+- [ ] On an authorized test account, verify private browser auth, complete LM and regular pagination, live newest-first LM ordering, actual album responses and artwork, and yt-dlp access to explicitly authorized canonical media. Exact live catalog shapes and extractable bitrates remain unverified. Unknown pagination and catalog shapes fail closed.
+- [ ] On a disposable DroppedNeedle instance, feed authorized single-track M4A and Ogg Opus fixtures with cover art through the real watcher. Verify organization, upgrade eligibility, and retention if an upgrade is unavailable. Record the tested DroppedNeedle version and whether flat single-track import works.
+- [ ] Verify DOWN and recovery using a disposable Kuma push monitor.
+- [ ] Confirm copyright holder and year before publishing under MIT.
+
+The offline results establish handoff behavior on the tested local filesystem. Deployment-dependent checks require authorization before accessing any account, importer, storage mount or monitor.

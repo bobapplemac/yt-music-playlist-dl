@@ -1,0 +1,88 @@
+#!/bin/sh
+set -eu
+
+compose() {
+    if [ -n "${DOCKER_COMPOSE_BIN:-}" ]; then
+        "$DOCKER_COMPOSE_BIN" "$@"
+    else
+        docker compose "$@"
+    fi
+}
+
+fixture="$(mktemp -d)"
+trap 'rm -rf -- "$fixture"' EXIT
+cp compose.yaml "$fixture/compose.yaml"
+install -d -m 0700 "$fixture/data" "$fixture/output/staging" "$fixture/output/import"
+printf '%s\n' KUMA_ENABLED=false > "$fixture/config.env"
+export PUID="$(id -u)" PGID="$(id -g)"
+test "$PUID" != 0
+test "$PGID" != 0
+cat > "$fixture/offline.yaml" <<'YAML'
+services:
+  yt-music-playlist-dl:
+    network_mode: none
+YAML
+project="ytm-smoke-$(basename "$fixture" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9-')"
+export COMPOSE_PROJECT_NAME="$project"
+cd "$fixture"
+
+docker image inspect yt-music-playlist-dl:local > image.json
+compose config --format json > resolved.json
+python3 - <<'PY'
+import json
+import os
+
+with open("image.json") as file:
+    image = json.load(file)[0]["Config"]
+assert image["User"] == "1000:1000"
+assert not image.get("ExposedPorts") and not image.get("Volumes")
+with open("resolved.json") as file:
+    config = json.load(file)
+service = config["services"]["yt-music-playlist-dl"]
+assert service["user"] == f"{os.environ['PUID']}:{os.environ['PGID']}"
+assert service["init"] and service["cap_drop"] == ["ALL"]
+assert not service.get("ports") and not config.get("volumes")
+assert {mount["target"] for mount in service["volumes"]} == {"/data", "/output"}
+assert all(mount["type"] == "bind" and not mount.get("bind", {}).get("create_host_path")
+           for mount in service["volumes"])
+PY
+
+fixture_run() {
+    compose -f compose.yaml -f offline.yaml run --rm --no-deps "$@"
+}
+
+fixture_run yt-music-playlist-dl status
+test ! -e data/state.db
+mv output output.saved
+if fixture_run yt-music-playlist-dl status > missing-output.log 2>&1; then
+    echo "Compose started with a missing bind source" >&2
+    exit 1
+fi
+test ! -e output
+mv output.saved output
+fixture_run --entrypoint python yt-music-playlist-dl -c '
+from config import Config, local_data, private
+from delivery import validate_output
+from state import State
+from worker import dependencies
+import os
+
+os.umask(0o077)
+config = Config.load()
+private(config.data, directory=True)
+local_data(config.data)
+dependencies()
+validate_output(config)
+with State(config.database) as state:
+    state.snapshot("LM", [], backfill=False)
+'
+fixture_run yt-music-playlist-dl status > status.json
+python3 - <<'PY'
+import json
+with open("status.json") as file:
+    status = json.load(file)
+assert status["playlists"]["LM"]["initialized_at"] and status["tracks"]["pending"] == 0
+PY
+test "$(stat -c '%a' data/state.db)" = 600
+test -z "$(find output -mindepth 2 -print -quit)"
+echo "Offline Compose smoke passed"

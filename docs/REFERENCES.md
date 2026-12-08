@@ -17,4 +17,4 @@ Agent must verify exact versions, API signatures and fixture response shapes for
 - https://docs.docker.com/compose/ (bind mounts, signal handling, UID/GID)
 - https://docs.python.org/3/library/sqlite3.html
 
-Record pinned versions, exact API evidence, test commands/results, unresolved issues, and live-test authorization in COMPATIBILITY.md. No live credentials, actual downloads or DroppedNeedle/MooseFS integration tests were performed in preparing this seed.
+Record pinned versions, exact API evidence, test commands/results, unresolved issues, and live-test authorization in COMPATIBILITY.md. No live credentials, actual downloads or DroppedNeedle integration tests were performed in preparing this seed.

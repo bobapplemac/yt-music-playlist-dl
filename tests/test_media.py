@@ -1,0 +1,141 @@
+import io
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from PIL import Image
+
+from artwork import normalize, safe_url
+from catalog import ATV, OMV, Track, resolve
+from common import Failure
+from media import filename, probe, process
+
+AUDIO = "aaaaaaaaaaa"
+VIDEO = "vvvvvvvvvvv"
+PERSON = [{"name": "First Artist", "id": "UC11111111"}, {"name": "Second Artist", "id": "UC22222222"}]
+ART_URL = "https://lh3.googleusercontent.com/synthetic"
+ROW = {"videoId": AUDIO, "videoType": ATV, "title": "Song (Live)", "artists": PERSON, "duration_seconds": 2,
+       "album": {"id": "MPREfixture"}}
+
+
+class CatalogFixture:
+    def __init__(self, songs=None):
+        self.songs = [ROW | {"resultType": "song"}] if songs is None else songs
+
+    def get_song(self, video_id):
+        return {"videoDetails": {"videoId": video_id}}
+
+    def search(self, title, *, filter, limit):
+        return self.songs
+
+    def get_album(self, identifier):
+        return {"title": "A Compilation", "artists": [{"name": "Various Artists", "id": None}],
+                "trackCount": 19, "year": "2025", "tracks": [ROW | {"trackNumber": 4}],
+                "thumbnails": [{"width": 64, "height": 64, "url": ART_URL},
+                               {"width": 32, "height": 32, "url": ART_URL + "smaller"}]}
+
+
+class CatalogTests(unittest.TestCase):
+    def test_A10_catalog_dispositions(self):
+        client = CatalogFixture()
+        self.assertIsNone(resolve(client, ROW | {"non_music": True}, resolve_videos=True))
+        self.assertEqual(resolve(client, ROW, resolve_videos=True).canonical, AUDIO)
+        with self.assertRaises(Failure) as failure:
+            resolve(client, ROW | {"videoType": None}, resolve_videos=True)
+        self.assertFalse(failure.exception.blocked)
+        self.assertEqual(failure.exception.code, "catalog_type_unknown")
+        client.songs.append(client.songs[0] | {"videoId": "bbbbbbbbbbb"})
+        with self.assertRaises(Failure) as failure:
+            resolve(client, ROW | {"videoId": VIDEO, "videoType": OMV}, resolve_videos=True)
+        self.assertTrue(failure.exception.blocked)
+        self.assertEqual(failure.exception.code, "omv_ambiguous")
+
+    def test_A11_alias_requires_artist_identity_and_version(self):
+        original = ROW | {"videoId": VIDEO, "videoType": OMV}
+        self.assertEqual(resolve(CatalogFixture(), original, resolve_videos=True).canonical, AUDIO)
+        for difference in ({"title": "Song"}, {"artists": [{"id": "UC33333333", "name": "First Artist"}]},
+                           {"duration_seconds": 75}):
+            with self.assertRaisesRegex(Failure, "omv_no_confident_match"):
+                resolve(CatalogFixture([ROW | {"resultType": "song"} | difference]), original, resolve_videos=True)
+
+
+class MediaTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.track = resolve(CatalogFixture(), ROW, resolve_videos=True)
+        art = io.BytesIO()
+        Image.new("RGB", (64, 64), "teal").save(art, "PNG")
+        self.cover, self.edge = normalize(art.getvalue())
+
+    def tone(self, codec, name):
+        result = self.folder / name
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi",
+                        "-i", "sine=frequency=440:duration=2", "-c:a", codec, str(result)], check=True)
+        return result
+
+    def media(self, source, mode="native"):
+        return process(source, self.folder, self.track, self.cover, self.edge, mode=mode, bitrate="320k")
+
+    def test_A12_compilation_and_multi_artist_tags(self):
+        from mutagen.mp4 import MP4
+
+        self.assertEqual(self.track.album_artists, ("Various Artists",))
+        self.assertEqual(self.track.artwork[0], ART_URL)
+        path, _, _ = self.media(self.tone("aac", "source.m4a"))
+        tagged = MP4(path)
+        self.assertEqual(tagged["\xa9ART"], ["First Artist", "Second Artist"])
+        self.assertEqual(tagged["aART"], ["Various Artists"])
+        self.assertEqual(tagged["trkn"], [(4, 19)])
+        self.assertEqual(tagged["\xa9day"], ["2025"])
+        self.assertNotIn("disk", tagged)
+
+    def test_A13_codec_preservation_and_art_roundtrip(self):
+        for encoder, name, codec, extension in (
+            ("aac", "source.m4a", "aac", ".m4a"),
+            ("libopus", "source.webm", "opus", ".opus"),
+            ("libmp3lame", "source.mp3", "mp3", ".mp3"),
+            ("flac", "source.flac", "flac", ".flac"),
+            ("libvorbis", "source.ogg", "vorbis", ".ogg"),
+        ):
+            with self.subTest(codec=codec):
+                source = self.tone(encoder, name)
+                tagged, actual, _ = self.media(source)
+                self.assertEqual((actual, tagged.suffix), (codec, extension))
+                self.assertEqual(probe(tagged)[0], codec)
+
+    def test_A14_mp3_fallback_and_explicit_mode(self):
+        source = self.tone("pcm_s16le", "source.wav")
+        result, codec, bitrate = self.media(source)
+        self.assertEqual((result.suffix, codec), (".mp3", "mp3"))
+        self.assertGreater(bitrate, 295000)
+        result.unlink()
+        result, codec, _ = self.media(self.tone("aac", "source.m4a"), "mp3")
+        self.assertEqual((result.suffix, codec), (".mp3", "mp3"))
+
+    def test_A15_corruption_bad_art_and_duration(self):
+        with self.assertRaisesRegex(Failure, "artwork_invalid_image"):
+            normalize(b"not an image")
+        stray = self.folder / "corrupt.mp3"
+        stray.write_bytes(b"not audio")
+        with self.assertRaisesRegex(Failure, "media_tool_failed"):
+            self.media(stray)
+        source = self.tone("aac", "source.m4a")
+        wrong = Track(AUDIO, "Movement", ("Artist",), "Album", ("Artist",), 100, (ART_URL,))
+        with self.assertRaisesRegex(Failure, "media_catalog_duration_mismatch"):
+            process(source, self.folder, wrong, self.cover, self.edge, mode="native", bitrate="320k")
+        self.assertEqual(list(self.folder.glob("artifact.*")), [])
+
+    def test_A16_hostile_metadata_and_artwork_url(self):
+        track = Track(AUDIO, "../$(:>/tmp/evil)\x00\n" * 100, ("../",), "Album", ("Artist",), 2, ())
+        name = filename(track, ".opus")
+        self.assertNotIn("/", name)
+        self.assertNotIn("$", name)
+        self.assertLess(len(name), 150)
+        self.assertTrue(name.endswith("[aaaaaaaaaaa].opus"))
+        for url in ("http://lh3.googleusercontent.com/x", "https://lh3.googleusercontent.com@host/x",
+                    "https://lh3.googleusercontent.com.evil.test/x", "https://127.0.0.1/x"):
+            with self.subTest(url=url), self.assertRaisesRegex(Failure, "artwork_url_rejected"):
+                safe_url(url)
