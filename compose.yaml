@@ -1,0 +1,21 @@
+services:
+  yt-music-playlist-dl:
+    build: .
+    image: yt-music-playlist-dl:local
+    container_name: yt-music-playlist-dl
+    restart: unless-stopped
+    init: true
+    user: "${PUID:-1000}:${PGID:-1000}"
+    env_file: [config.env]
+    volumes:
+      - ./data:/data
+      - ./output:/output
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    stop_grace_period: 120s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
