@@ -1,4 +1,4 @@
-# Resolve compatible versions and hashes in Phase 0; do not use this as a production lock.
+# Resolve with uv pip compile --generate-hashes for Python 3.13.
 ytmusicapi
 yt-dlp[default]
 yt-dlp-ejs

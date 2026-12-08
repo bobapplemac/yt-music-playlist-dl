@@ -1,12 +1,14 @@
 # yt-music-playlist-dl
 
-A small Dockerized Python utility that watches YouTube Music playlists and delivers validated, tagged audio from authorized sources to a local import directory. Defaults to Liked Music (`LM`), forward-only. Designed to work with DroppedNeedle without depending on its API.
+A synchronous Python service that watches YouTube Music playlists and hands complete, tagged audio files to an independent importer. It defaults to Liked Music (`LM`) and records existing items as a baseline. Removals and reorders leave queued work and delivered files intact.
 
-**Status:** specification-only repository seed; application not implemented. Start with `AGENTS.md`, `SPEC.md`, and `docs/ACCEPTANCE.md`. Templates are supplied for implementation, not a working deployment.
+Configure only playlists whose eligible media you are authorized to download, including canonical audio selected for music-video aliases. If Liked Music contains mixed-rights material, use a dedicated playlist. A streaming subscription alone does not grant export rights.
 
-## Intended deployment
+## Run with Docker Compose
 
-Clone into `/opt/yt-music-playlist-dl`. Copy `config.env.example` to `config.env`, create `data` and `output/{staging,import}`, set ownership to the chosen service UID/GID, and keep credentials private. `output` may be a symlink to a common storage directory (e.g. MooseFS); state should reside on local storage. Configure DroppedNeedle to watch only `output/import`. After implementation:
+1. Copy `config.env.example` to `config.env` and set `YTMUSIC_PLAYLISTS`. Configure non-root `PUID` and `PGID` in Compose's `.env` or the shell when the defaults of 1000 are unsuitable.
+2. Provision `data` on local storage and `output/staging` and `output/import` under one output mount. The service UID owns `data` with mode `0700`. Give the importer access to `output/import` through the shared group.
+3. Configure browser authentication and take a baseline before starting the watcher.
 
 ```sh
 docker compose build
@@ -15,9 +17,6 @@ docker compose run --rm yt-music-playlist-dl test-auth
 docker compose run --rm yt-music-playlist-dl init
 docker compose up -d
 docker compose exec yt-music-playlist-dl status
-docker compose logs -f
 ```
 
-`init` snapshots existing tracks without acquiring them. Subsequent additions are eligible. Use only media you have permission to download; a streaming subscription alone is not permission to export files. No DRM/access-control bypass, rate-limit evasion, or third-party acquisition service integration is in scope.
-
-See `docs/OPERATIONS.md` for planned operational behavior and `docs/REFERENCES.md` for upstream validation tasks.
+The Compose service has no inbound ports and uses bind mounts. See [Operations](docs/OPERATIONS.md) for permissions, commands, build and test instructions, and delivery recovery. The [compatibility report](docs/COMPATIBILITY.md) maps every acceptance gate to its evidence. Live DroppedNeedle import and upgrade eligibility remain deployment checks.
