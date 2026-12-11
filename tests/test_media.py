@@ -4,6 +4,8 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -11,6 +13,8 @@ from artwork import normalize, safe_url
 from catalog import ATV, OMV, Track, resolve
 from common import Failure
 from media import filename, probe, process
+from source import snapshot_rows
+from worker import dispatch
 
 AUDIO = "aaaaaaaaaaa"
 VIDEO = "vvvvvvvvvvv"
@@ -99,13 +103,30 @@ class CatalogTests(unittest.TestCase):
         client = CatalogFixture([])
         with patch.object(client, "get_song", return_value=response):
             track = resolve(client, {"videoId": VIDEO}, resolve_videos=True, approved=True)
-        self.assertTrue(track.video_artwork)
+        self.assertTrue(track.original_video)
         self.assertEqual(track.artwork, (large, small))
         self.assertEqual(safe_url(large, video_id=VIDEO), large)
         with self.assertRaisesRegex(Failure, "artwork_url_rejected"):
             safe_url(large, video_id=AUDIO)
         with self.assertRaisesRegex(Failure, "artwork_url_rejected"):
             safe_url(large)
+
+    def test_trusted_regular_video_uses_channel_and_playlist_thumbnail(self):
+        thumbnail = f"https://i.ytimg.com/vi/{VIDEO}/hqdefault.jpg"
+        row = snapshot_rows([{
+            "videoId": VIDEO, "non_music": True,
+            "thumbnails": [{"url": thumbnail, "width": 480, "height": 360}],
+        }], None)[0][0]
+        response = {"videoDetails": {
+            "videoId": VIDEO, "title": "A regular upload", "author": "Fixture channel", "lengthSeconds": "2",
+        }}
+        client = CatalogFixture([])
+        with patch.object(client, "get_song", return_value=response):
+            self.assertIsNone(resolve(client, row, resolve_videos=True))
+            track = resolve(client, row, resolve_videos=True, trusted=True)
+        self.assertEqual((track.canonical, track.title, track.artists, track.artwork),
+                         (VIDEO, "A regular upload", ("Fixture channel",), (thumbnail,)))
+        self.assertTrue(track.original_video)
 
     def test_A11_alias_requires_artist_identity_and_version(self):
         original = ROW | {"videoId": VIDEO, "videoType": OMV}
@@ -216,6 +237,44 @@ class MediaTests(unittest.TestCase):
         read = OggOpus(result)
         self.assertEqual(read["source_video_id"], [VIDEO])
         self.assertEqual(Picture(base64.b64decode(read["metadata_block_picture"][0])).write(), saved.write())
+
+    def test_original_video_worker_extracts_audio_with_optional_thumbnail(self):
+        from dataclasses import asdict
+
+        from mutagen.mp4 import MP4
+
+        config = SimpleNamespace(staging=self.folder, audio_mode="native", mp3_bitrate="320k")
+        job = self.folder / "job"
+        job.mkdir()
+        source = job / "source.mp4"
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=size=32x32:duration=2",
+            "-f", "lavfi", "-i", "sine=duration=2", "-c:v", "mpeg4", "-c:a", "aac", str(source),
+        ], check=True)
+        track = Track(VIDEO, "A regular upload", ("Fixture channel",), "", (), 2,
+                      (f"https://i.ytimg.com/vi/{VIDEO}/hqdefault.jpg",), original_video=True)
+        with self.assertRaisesRegex(Failure, "media_unexpected_stream"):
+            probe(source)
+        with patch("artwork.fetch", side_effect=Failure("artwork_http_error")) as fetch, \
+                patch("acquisition.download", return_value=source) as download:
+            name, codec, _ = dispatch("media", config, [asdict(track), str(job)])
+        fetch.assert_called_once_with(track.artwork, video_id=VIDEO)
+        download.assert_called_once_with(config, VIDEO, job, allow_video=True)
+        self.assertEqual(codec, "aac")
+        self.assertEqual(probe(job / name)[0], "aac")
+        audio = MP4(job / name)
+        self.assertEqual(audio["\xa9nam"], [track.title])
+        self.assertEqual(audio["\xa9ART"], list(track.artists))
+        self.assertNotIn("covr", audio)
+
+        image = io.BytesIO()
+        Image.new("RGB", (160, 90), "teal").save(image, "PNG")
+        cover, dimensions = normalize(image.getvalue(), square=False)
+        (job / name).unlink()
+        with patch("artwork.fetch", return_value=(cover, dimensions)), \
+                patch("acquisition.download", return_value=source):
+            name, _, _ = dispatch("media", config, [asdict(track), str(job)])
+        self.assertEqual(MP4(job / name)["covr"], [cover])
 
     def test_A14_mp3_fallback_and_explicit_mode(self):
         source = self.tone("pcm_s16le", "source.wav")

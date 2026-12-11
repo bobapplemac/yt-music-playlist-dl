@@ -66,7 +66,7 @@ class Track:
     track_total: int | None = None
     date: str | None = None
     local_single_album: bool = False
-    video_artwork: bool = False
+    original_video: bool = False
 
 
 def player(client, identifier: str) -> Row:
@@ -121,8 +121,7 @@ def resolve_alias(client, row: Row, duration: float) -> Row:
     return next(iter(matches.values()))
 
 
-def video_thumbnails(details: Row) -> tuple[str, ...]:
-    thumbnails = mapping(details.get("thumbnail")).get("thumbnails")
+def video_thumbnails(thumbnails: Any) -> tuple[str, ...]:
     pixels: dict[str, int] = {}
     for item in thumbnails if isinstance(thumbnails, list) else []:
         item = mapping(item)
@@ -145,10 +144,13 @@ def approved_video(client, row: Row) -> Track:
     if not title or not duration:
         raise Failure("approved_video_metadata_missing")
     album = label(mapping(row.get("album")).get("name"))
-    artwork = video_thumbnails(details)
+    artwork = tuple(dict.fromkeys(
+        video_thumbnails(mapping(details.get("thumbnail")).get("thumbnails"))
+        + video_thumbnails(row.get("thumbnails"))
+    ))
     return Track(identifier, title, credited_artists, album or title,
                  () if album else credited_artists, duration, artwork,
-                 local_single_album=not album, video_artwork=bool(artwork))
+                 local_single_album=not album, original_video=True)
 
 
 # Catalog categorization and unavailable release metadata can be overridden
@@ -158,14 +160,16 @@ LIKED_ORIGINAL_FALLBACK = {
     "unsupported_catalog_type", "catalog_type_unknown", "omv_no_confident_match",
     "omv_resolution_disabled", "omv_ambiguous", "omv_metadata_missing",
     "omv_candidate_metadata_missing", "catalog_album_id_missing",
-    "catalog_required_metadata_missing", "catalog_square_artwork_missing",
+    "catalog_title_missing", "catalog_required_metadata_missing", "catalog_square_artwork_missing",
 }
 
 
 def resolve(client, row: Row, *, resolve_videos: bool, approved: bool = False,
             trusted: bool = False) -> Track | None:
+    if row.get("non_music") is True:
+        return approved_video(client, row) if trusted else None
     if approved:
-        return None if row.get("non_music") is True else approved_video(client, row)
+        return approved_video(client, row)
     try:
         track = resolve_catalog(client, row, resolve_videos=resolve_videos)
     except Failure as error:
@@ -177,8 +181,6 @@ def resolve(client, row: Row, *, resolve_videos: bool, approved: bool = False,
 
 def resolve_catalog(client, row: Row, *, resolve_videos: bool) -> Track | None:
     identifier = row["videoId"]
-    if row.get("non_music") is True:
-        return None
     kind = row.get("videoType")
     duration = seconds(row.get("duration_seconds"))
     if not kind or (kind in (ATV, OMV) and not duration):

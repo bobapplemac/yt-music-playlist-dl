@@ -16,7 +16,7 @@ class Quiet:
         pass
 
 
-def download(config: Config, canonical: str, job: Path) -> Path:
+def download(config: Config, canonical: str, job: Path, *, allow_video: bool = False) -> Path:
     from yt_dlp import YoutubeDL
     from yt_dlp.utils import DownloadError
 
@@ -32,7 +32,8 @@ def download(config: Config, canonical: str, job: Path) -> Path:
             raise Failure("media_size_limit", blocked=True)
 
     options = {
-        "format": "bestaudio", "noplaylist": True, "outtmpl": str(job / "source.%(ext)s"),
+        "format": "bestaudio/b" if allow_video else "bestaudio",
+        "noplaylist": True, "outtmpl": str(job / "source.%(ext)s"),
         "socket_timeout": 8, "retries": 0, "fragment_retries": 0, "extractor_retries": 0,
         "file_access_retries": 0, "cachedir": False, "remote_components": [],
         "js_runtimes": {"deno": {}}, "allowed_extractors": ["youtube"], "logger": Quiet(),
@@ -48,7 +49,7 @@ def download(config: Config, canonical: str, job: Path) -> Path:
         with YoutubeDL(options) as downloader:
             info = downloader.extract_info(watch_url(canonical), download=True)
             if (not info or info.get("id") != canonical or info.get("acodec") in (None, "none")
-                    or info.get("vcodec") != "none" or info.get("is_live")):
+                    or (not allow_video and info.get("vcodec") != "none") or info.get("is_live")):
                 raise Failure("media_source_identity_or_format")
             path = Path(downloader.prepare_filename(info))
     except DownloadError as error:

@@ -18,7 +18,7 @@ All automated tests offline with fake playlist/catalog/acquisition/health adapte
 | A12 | Compilation and multiple artists | Correct album artist, track artist and optional tags |
 | A13 | AAC, Opus, MP3 fixtures | Native codec preserved; correct extension/container and embedded artwork |
 | A14 | MP3 fallback | Only when configured/needed; no lossy-to-FLAC |
-| A15 | Bad art, corrupt audio, duration mismatch | No publish; retry or block with reason |
+| A15 | Bad art, corrupt audio, duration mismatch | Invalid catalog art or audio prevents publication and is retried or blocked. Original-video audio can publish when its optional thumbnail is unavailable |
 | A16 | Hostile filename, metadata, URL | No traversal, shell execution, secret disclosure or arbitrary fetch |
 | A17 | Watch folder sees only completed file | Atomic no-clobber handoff; no partial files |
 | A18 | EXDEV / missing mount / unwritable dir | Fail closed; no copy or wrong-directory publish |

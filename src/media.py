@@ -22,7 +22,7 @@ def command(args: list[str], timeout: int = 30) -> bytes:
         raise Failure("media_tool_failed") from None
 
 
-def probe(path: Path) -> tuple[str, set[str], float, int | None]:
+def probe(path: Path, *, allow_video: bool = False) -> tuple[str, set[str], float, int | None]:
     raw = command([
         "ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe",
         "-show_entries", "format=format_name,duration,bit_rate:stream=codec_type,codec_name:stream_disposition=attached_pic",
@@ -34,7 +34,7 @@ def probe(path: Path) -> tuple[str, set[str], float, int | None]:
         audio = [stream for stream in streams if stream["codec_type"] == "audio"]
         if len(audio) != 1 or any(stream["codec_type"] != "audio" and
                                   (stream["codec_type"] != "video" or
-                                   stream.get("disposition", {}).get("attached_pic") != 1)
+                                   (not allow_video and stream.get("disposition", {}).get("attached_pic") != 1))
                                   for stream in streams):
             raise Failure("media_unexpected_stream")
         container = data["format"]
@@ -56,7 +56,7 @@ def filename(track: Track, suffix: str) -> str:
 
 def process(source: Path, folder: Path, track: Track, cover: bytes | None,
             dimensions: tuple[int, int], *, mode: str, bitrate: str) -> tuple[Path, str, int | None]:
-    original_codec, _, duration, _ = probe(source)
+    original_codec, _, duration, _ = probe(source, allow_video=track.original_video)
     if not within_duration(duration, track.duration):
         raise Failure("media_catalog_duration_mismatch")
     codec = original_codec if mode == "native" and original_codec in NATIVE else "mp3"

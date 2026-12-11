@@ -78,6 +78,10 @@ An authorized live test confirmed private playlist access and audio handoff to t
 
 The worker's terminal Kuma UP and DOWN pushes were acknowledged during the test deployment. The offline suite exercised progress pushes and confirmed that a progress heartbeat preserves DOWN when unresolved work exists. Importer pickup and upgrade eligibility remain deployment checks.
 
+### Trusted Liked Music video fallback
+
+All 64 tests passed with the edited source and tests mounted read-only in the published `r1` runtime and Docker networking disabled. Synthetic fixtures verified regular-video eligibility, channel and title tags, thumbnail selection and embedding, audio extraction from a combined stream, and delivery when a thumbnail is unavailable. Live validation of this change is pending.
+
 ## Release checklist
 
 - [x] Pass A01–A33 offline or with the reproducible container and Compose checks above.

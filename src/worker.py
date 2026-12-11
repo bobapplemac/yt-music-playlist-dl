@@ -55,11 +55,14 @@ def dispatch(operation: str, config: Config, payload: Any) -> Any:
         job = Path(directory)
         if job.parent != config.staging or job.resolve() != job or not job.is_dir():
             raise Failure("media_work_dir_invalid")
-        cover, dimensions = (
-            fetch(track.artwork, video_id=track.canonical if track.video_artwork else None)
-            if track.artwork else (None, (0, 0))
-        )
-        source = download(config, track.canonical, job)
+        cover, dimensions = None, (0, 0)
+        if track.artwork:
+            try:
+                cover, dimensions = fetch(track.artwork, video_id=track.canonical if track.original_video else None)
+            except Failure as error:
+                if not track.original_video or error.defer:
+                    raise
+        source = download(config, track.canonical, job, allow_video=track.original_video)
         path, codec, bitrate = process(source, job, track, cover, dimensions, mode=config.audio_mode,
                                        bitrate=config.mp3_bitrate)
         return [path.name, codec, bitrate]

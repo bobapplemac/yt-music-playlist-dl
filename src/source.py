@@ -34,7 +34,7 @@ def snapshot_rows(rows: Any, limit: int | None) -> tuple[list[Row], int]:
             unique[identifier] = {
                 key: row[key] for key in (
                     "videoId", "videoType", "title", "artists", "album", "duration_seconds",
-                    "isAvailable", "non_music",
+                    "isAvailable", "non_music", "thumbnails",
                 ) if key in row
             }
     return list(unique.values()), unavailable
