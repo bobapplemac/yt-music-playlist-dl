@@ -4,6 +4,7 @@ import os
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from itertools import chain
 from pathlib import Path
 from tempfile import mkdtemp
 from threading import Event
@@ -14,7 +15,7 @@ import fcntl
 from catalog import Track
 from common import Busy, Failure, Interrupted
 from config import Config, private
-from delivery import cleanup, publish, validate_output
+from delivery import cleanup, publish, validate_output, watch_files
 from media import MediaInfo, filename
 from runtime import BudgetSpent
 from source import Row, snapshot_rows
@@ -30,6 +31,7 @@ class Adapter(Protocol):
     def liked_baseline(self, deadline: float) -> tuple[list[Row], bool]: ...
     def resolve(self, row: Row, deadline: float, *, approved: bool = False,
                 trusted: bool = False) -> Track | None: ...
+    def existing(self, identifier: str, names: list[str], deadline: float) -> str | None: ...
     def acquire(self, track: Track, job: Path, deadline: float,
                 *, on_wait: Callable[[], None] | None = None) -> tuple[Path, MediaInfo]: ...
     def push(self, up: bool, message: str, elapsed: int, deadline: float) -> None: ...
@@ -131,7 +133,19 @@ def delivery_comment(track: Track, audio: MediaInfo, name: str) -> str:
 
 def process_jobs(config: Config, state: State, adapter: Adapter,
                  deadline: float, stop: Event, progress: Callable[[], None] | None) -> bool:
-    for job in state.due():
+    files = watch_files(config.incoming)
+
+    def existing_comment(canonical: str) -> str | None:
+        if canonical in state.downloaded:
+            return ""
+        names = files.get(canonical)
+        if names and (name := adapter.existing(canonical, names, deadline)):
+            return f"matched_existing | file={name}"
+        return None
+
+    conflicts = [job for job in state.jobs.values()
+                 if job["status"] == "blocked" and job["last_error_code"] == "delivery_destination_conflict"]
+    for job in chain(conflicts, state.due()):
         if stop.is_set() or time.monotonic() >= deadline:
             break
         identifier = job["original_id"]
@@ -139,13 +153,19 @@ def process_jobs(config: Config, state: State, adapter: Adapter,
             continue
         if progress is not None:
             progress()
-        description = ""
+        blocked = job["status"] == "blocked"
+        canonical = (job["canonical_id"] or identifier) if blocked else identifier
         try:
-            trusted = config.trust_liked and "LM" in config.playlists and job["liked"]
-            track = adapter.resolve(job["evidence"], deadline, approved=job["approved"], trusted=trusted)
-            if track is not None:
-                job["canonical_id"] = track.canonical
-                if track.canonical not in state.downloaded:
+            if blocked:
+                description = existing_comment(canonical)
+            else:
+                trusted = config.trust_liked and "LM" in config.playlists and job["liked"]
+                track = adapter.resolve(job["evidence"], deadline, approved=job["approved"], trusted=trusted)
+                description = None
+                if track is not None:
+                    canonical = job["canonical_id"] = track.canonical
+                    description = existing_comment(canonical)
+                if track is not None and description is None:
                     if stop.is_set():
                         break
                     folder = Path(mkdtemp(prefix=".ytm-job-", dir=config.staging))
@@ -160,19 +180,23 @@ def process_jobs(config: Config, state: State, adapter: Adapter,
         except (BudgetSpent, Interrupted):
             break
         except Failure as error:
-            retry(config, state, job, error)
+            if not blocked:
+                retry(config, state, job, error)
             if error.defer:
                 return False
             continue
         except OSError:
-            retry(config, state, job, Failure("artifact_io_failure"))
+            if not blocked:
+                retry(config, state, job, Failure("artifact_io_failure"))
             continue
 
-        if track is None:
+        if description is not None:
+            state.complete(identifier, canonical, description)
+            if description.startswith("matched_existing |"):
+                LOG.info("track=%s disposition=matched_existing", identifier)
+        elif not blocked:
             state.transition(identifier, "ignored_non_music", code="confirmed_nonmusic")
             LOG.info("track=%s disposition=ignored_non_music", identifier)
-        else:
-            state.complete(identifier, track.canonical, description)
     return not stop.is_set()
 
 

@@ -8,13 +8,42 @@ import stat
 import tempfile
 from pathlib import Path
 
+from mutagen import MutagenError
+
 from common import Failure
 from config import Config
+from tagging import matches_source
 
 LOG = logging.getLogger(__name__)
 WORK = re.compile(r"\.ytm-job-[a-z0-9_]{8}")
 FINAL = re.compile(r"[A-Za-z0-9 _-]{1,120} \[([A-Za-z0-9_-]{11})\]\.(m4a|mp3|opus|ogg|flac)")
 ARTIFACT = re.compile(r"artifact\.(m4a|mp3|opus|ogg|flac)")
+
+
+def watch_files(directory: Path) -> dict[str, list[str]]:
+    matches: dict[str, list[str]] = {}
+    for path in sorted(directory.iterdir()):
+        if match := FINAL.fullmatch(path.name):
+            matches.setdefault(match[1], []).append(path.name)
+    return matches
+
+
+def find_existing(directory: Path, identifier: str, names: list[str]) -> str | None:
+    for name in names:
+        match = FINAL.fullmatch(name)
+        if not match or match[1] != identifier:
+            continue
+        path = directory / name
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if (stat.S_ISREG(info.st_mode) and 0 < info.st_size <= 300 * 1024 * 1024
+                        and matches_source(stream, path.suffix, identifier)):
+                    return name
+        except (OSError, MutagenError, ValueError):
+            continue
+    return None
 
 
 def rename_noreplace(source: Path, destination: Path) -> None:

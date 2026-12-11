@@ -12,6 +12,7 @@ from PIL import Image
 from artwork import normalize, safe_url
 from catalog import ATV, OMV, Track, resolve
 from common import Failure
+from delivery import find_existing
 from media import filename, probe, process
 from source import snapshot_rows
 from worker import dispatch
@@ -185,6 +186,15 @@ class MediaTests(unittest.TestCase):
                 self.assertEqual((info.cover_width, info.cover_height), (64, 64))
                 self.assertAlmostEqual(info.duration, 2, delta=0.1)
                 self.assertEqual(probe(tagged)[0], codec)
+                watched = self.folder / filename(self.track, extension)
+                tagged.rename(watched)
+                self.assertEqual(dispatch("existing", SimpleNamespace(incoming=self.folder),
+                                          [AUDIO, [watched.name]]), watched.name)
+                wrongly_named = self.folder / watched.name.replace(AUDIO, VIDEO)
+                watched.rename(wrongly_named)
+                self.assertIsNone(find_existing(self.folder, VIDEO, [wrongly_named.name]))
+                watched.symlink_to(wrongly_named)
+                self.assertIsNone(find_existing(self.folder, AUDIO, [watched.name]))
 
     def test_approved_audio_can_omit_album_and_cover(self):
         from mutagen.oggopus import OggOpus

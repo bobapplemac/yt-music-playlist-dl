@@ -33,6 +33,10 @@ def dependencies() -> None:
 def dispatch(operation: str, config: Config, payload: Any) -> Any:
     if operation == "dependencies":
         return dependencies()
+    if operation == "existing":
+        from delivery import find_existing
+        identifier, names = payload
+        return find_existing(config.incoming, identifier, names)
     if operation in {"snapshot", "liked_baseline", "catalog"}:
         from source import liked_baseline, music_client, playlist_snapshot
         client = music_client(config)

@@ -14,7 +14,7 @@ MODE = os.environ.get("OFFLINE_TEST_MODE")
 
 class OfflineAdapter(FixtureAdapter):
     def __init__(self, stop):
-        super().__init__()
+        super().__init__(ROOT / "output" / "import")
         self.stop = stop
         if MODE in {"read", "processing"}:
             self.playlists["LM"] = [{"videoId": AUDIO}]

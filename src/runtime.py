@@ -87,6 +87,9 @@ class Runtime:
         resolved = self.call("catalog", [row, approved, trusted], deadline, 40)
         return Track(**resolved) if resolved is not None else None
 
+    def existing(self, identifier: str, names: list[str], deadline: float) -> str | None:
+        return self.call("existing", [identifier, names], deadline)
+
     def acquire(self, track: Track, job: Path, deadline: float,
                 *, on_wait: Callable[[], None] | None = None) -> tuple[Path, MediaInfo]:
         name, audio = self.call("media", [asdict(track), str(job)], deadline, on_wait=on_wait)

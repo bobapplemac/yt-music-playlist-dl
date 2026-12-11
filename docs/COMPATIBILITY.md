@@ -88,6 +88,8 @@ A cache-free local build passed all 66 network-disabled unit and integration tes
 
 With the delivery comments added, all 67 tests passed with the edited source mounted read-only in the `r2` runtime and Docker networking disabled. The tests read back comments from a synthetic handoff, checked short alias records and missing optional fields, and verified the reported media properties against generated audio and artwork.
 
+The existing-file check passed all 69 tests with the edited source mounted read-only in the `r3` runtime and Docker networking disabled. Generated audio verified embedded source-ID checks across all supported containers, rejection of mismatched IDs and symlinks, and clearing a prior conflict without reacquisition.
+
 ## Release checklist
 
 - [x] Pass A01–A33 offline or with the reproducible container and Compose checks above.

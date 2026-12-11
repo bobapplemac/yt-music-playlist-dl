@@ -18,11 +18,12 @@ from catalog import Track
 from common import Failure
 from common import __file__ as common_file
 from config import Config
-from delivery import rename_noreplace, validate_output
+from delivery import find_existing, rename_noreplace, validate_output
 from health import push_url
 from media import MediaInfo
 from service import cycle, delivery_comment
 from state import State
+from tagging import tag
 from test_discovery import song
 from test_media import ART_URL, AUDIO, VIDEO
 
@@ -32,7 +33,8 @@ FINAL = f"Artist - Song [{AUDIO}].m4a"
 
 
 class FixtureAdapter:
-    def __init__(self):
+    def __init__(self, incoming=None):
+        self.incoming = incoming
         self.playlists = {"LM": []}
         self.scans = []
         self.downloads = []
@@ -64,6 +66,9 @@ class FixtureAdapter:
         file.write_bytes(b"offline acquisition adapter fixture")
         return file, MediaInfo("aac", 24000, 2.125, False, 64, 64)
 
+    def existing(self, identifier, names, deadline):
+        return find_existing(self.incoming, identifier, names)
+
     def push(self, up, message, elapsed, deadline):
         self.pushes.append(up)
         self.push_messages.append(message)
@@ -89,7 +94,7 @@ class ServiceTests(unittest.TestCase):
         self.addCleanup(os.umask, previous)
         self.state = State(self.cfg.data)
         self.stop = Event()
-        self.adapter = FixtureAdapter()
+        self.adapter = FixtureAdapter(self.cfg.incoming)
         self.final = self.cfg.incoming / FINAL
 
     def run_cycle(self):
@@ -229,6 +234,42 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.final.read_bytes(), b"existing fixture")
         self.assertEqual(self.state.jobs[AUDIO]["status"], "blocked")
         self.assertNotIn(AUDIO, self.state.downloaded)
+
+    def put_tagged_audio(self, path):
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=duration=2",
+            "-c:a", "aac", str(path),
+        ], check=True)
+        track = self.adapter.resolve({"videoId": AUDIO}, time.monotonic() + 5)
+        tag(path, track, None, (0, 0))
+
+    def test_existing_canonical_file_skips_alias_download(self):
+        self.adapter.playlists["LM"] = [{"videoId": VIDEO}]
+        existing = self.cfg.incoming / f"Older title [{AUDIO}].m4a"
+        self.put_tagged_audio(existing)
+        before = existing.read_bytes()
+        self.assertEqual(self.run_cycle(), 0)
+        self.assertEqual(existing.read_bytes(), before)
+        self.assertFalse(self.final.exists())
+        self.assertEqual(self.adapter.downloads, [])
+        self.assertEqual((self.data / "downloaded.state").read_text(),
+                         f"{AUDIO} # matched_existing | file={existing.name}\n"
+                         f"{VIDEO} # alias_of={AUDIO}\n")
+        self.assertEqual(self.adapter.pushes, [True])
+
+    def test_verified_existing_file_clears_prior_conflict_without_reacquiring(self):
+        self.adapter.playlists["LM"] = [{"videoId": AUDIO}]
+        self.final.write_bytes(b"unverified fixture")
+        self.assertEqual(self.run_cycle(), 1)
+        self.final.unlink()
+        self.put_tagged_audio(self.final)
+        worker_state = State(self.data)
+        before = self.final.stat().st_mtime_ns
+        self.assertEqual(cycle(self.cfg, worker_state, self.adapter, self.stop), 0)
+        self.assertEqual(self.final.stat().st_mtime_ns, before)
+        self.assertEqual(self.adapter.downloads, [AUDIO])
+        self.assertEqual(worker_state.counts()["blocked"], 0)
+        self.assertEqual(self.adapter.pushes, [False, True])
 
     def test_A24_success_commits_with_one_down_push(self):
         regular = "PLregular123"

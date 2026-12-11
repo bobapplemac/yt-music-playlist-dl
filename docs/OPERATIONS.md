@@ -73,6 +73,8 @@ Pending backlog alone can remain UP. Retries, blocked work, and failed snapshots
 
 A delivery is recorded after the completed file is moved into the watch folder. If the worker is interrupted before recording it, the job remains queued. A retry leaves an identical file already at the destination in place and blocks on a different file. If the importer already consumed the file, the retry may hand it off again.
 
+Before acquiring a track, the worker checks watch-folder filenames ending in its resolved video ID. A readable audio file with the same embedded source ID is recorded as `matched_existing` without changing the file. Earlier filename conflicts are rechecked at the start of each processing cycle. A matching file clears the block without another download. A conflicting file without a verified match remains blocked.
+
 Use `status` to find a retrying or blocked ID. Check importer history before using `reconcile ID --mark-delivered`. To try again, resolve any conflicting destination and use `reconcile ID --retry`. Then run `sync` or wait for the worker.
 
 Always retain the original downstream file when testing upgrade eligibility. If native imports work but downstream upgrade requires MP3, set `AUDIO_MODE=mp3` for future jobs after testing. MP3 conversion uses 320 kbps and cannot improve fidelity. The default preserves supported codecs, including remuxing WebM Opus to Ogg Opus. The pipeline compares container duration with catalog duration using the greater of five seconds or three percent and fully decodes the output. Missing required catalog fields block publication. Disc numbering is omitted because the verified catalog shape provides no reliable values.

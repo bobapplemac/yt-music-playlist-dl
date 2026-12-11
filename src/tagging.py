@@ -1,10 +1,12 @@
 import base64
 from pathlib import Path
+from typing import BinaryIO
 
 from mutagen import File
 from mutagen.flac import FLAC, Picture
 from mutagen.id3 import APIC, TALB, TDRC, TIT2, TLEN, TPE1, TPE2, TRCK, TXXX, WXXX, ID3
 from mutagen.mp4 import MP4, MP4Cover
+from mutagen.mp3 import MP3
 from mutagen.oggopus import OggOpus
 from mutagen.oggvorbis import OggVorbis
 
@@ -14,10 +16,25 @@ from common import Failure, watch_url
 
 ALBUM_SOURCE = "single_title_fallback"
 MP4_ALBUM_SOURCE = "----:com.apple.iTunes:ALBUM_SOURCE"
+VORBIS_TYPES = {".opus": OggOpus, ".ogg": OggVorbis, ".flac": FLAC}
 
 
 def vorbis_file(path: Path):
-    return {".opus": OggOpus, ".ogg": OggVorbis, ".flac": FLAC}[path.suffix](path)
+    return VORBIS_TYPES[path.suffix](path)
+
+
+def matches_source(stream: BinaryIO, suffix: str, identifier: str) -> bool:
+    if suffix == ".m4a":
+        audio = MP4(stream)
+        matches = audio.get("----:com.apple.iTunes:SOURCE_VIDEO_ID") == [identifier.encode()]
+    elif suffix == ".mp3":
+        audio = MP3(stream)
+        frame = audio.tags.get("TXXX:SOURCE_VIDEO_ID") if audio.tags is not None else None
+        matches = frame is not None and frame.text == [identifier]
+    else:
+        audio = VORBIS_TYPES[suffix](stream)
+        matches = audio.get("source_video_id") == [identifier]
+    return matches and audio.info.length > 0
 
 
 def picture(cover: bytes, dimensions: tuple[int, int]) -> Picture:
