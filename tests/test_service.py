@@ -339,14 +339,19 @@ class ServiceTests(unittest.TestCase):
     def test_short_routine_liked_poll_delivers_and_keeps_last_complete_timestamp(self):
         before = self.state.summary(("LM",))["playlists"]["LM"]
         self.assertTrue(before["last_full_scan_complete"])
-        with patch.object(self.adapter, "scan_playlist", return_value=PlaylistScan([{"videoId": AUDIO}], [AUDIO], 2, False)):
-            self.assertEqual(self.run_cycle(), 1)
+        short = PlaylistScan([{"videoId": AUDIO}], [AUDIO], 2, False)
+        with (
+            patch.object(self.adapter, "scan_playlist", return_value=short),
+            self.assertLogs("service", "WARNING") as logs,
+        ):
+            self.assertEqual(self.run_cycle(), 0)
+        self.assertIn("playlist=LM reason=short_poll_snapshot returned=1 reported=2", logs.output[0])
         playlist = State(self.data).summary(("LM",))["playlists"]["LM"]
         self.assertTrue(playlist["baseline_complete"])
         self.assertFalse(playlist["last_full_scan_complete"])
         self.assertEqual(playlist["last_success_at"], before["last_success_at"])
         self.assertEqual(self.adapter.downloads, [AUDIO])
-        self.assertEqual(self.adapter.pushes, [False])
+        self.assertEqual(self.adapter.pushes, [True])
 
     def test_A25_auth_or_rate_limit_defers_related_source(self):
         for error in ("playlist_auth_failed", "playlist_rate_limited"):
@@ -362,8 +367,8 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.state.jobs.get(song(2)["videoId"])["status"], "pending")
         self.assertEqual(self.adapter.downloads, [])
 
-    def test_slow_download_sends_progress_then_one_terminal_heartbeat(self):
-        self.adapter.playlists["LM"] = [{"videoId": AUDIO}]
+    def test_short_liked_poll_sends_up_progress_then_one_terminal_heartbeat(self):
+        short = PlaylistScan([{"videoId": AUDIO}], [AUDIO], 2, False)
         clock = [100.0]
         acquire = self.adapter.acquire
 
@@ -374,7 +379,8 @@ class ServiceTests(unittest.TestCase):
             return acquire(track, job, deadline)
 
         with patch("service.time.monotonic", side_effect=lambda: clock[0]), patch.object(
-                self.adapter, "acquire", side_effect=slow_download):
+                self.adapter, "acquire", side_effect=slow_download), patch.object(
+                self.adapter, "scan_playlist", return_value=short):
             self.assertEqual(self.run_cycle(), 0)
         self.assertEqual(self.adapter.pushes, [True, True])
         self.assertTrue(self.adapter.push_messages[0].startswith("in_progress "))
@@ -384,7 +390,7 @@ class ServiceTests(unittest.TestCase):
     def test_progress_preserves_down_when_a_track_is_blocked(self):
         self.state.snapshot("LM", [song(1)], backfill=True)
         self.state.transition(song(1)["videoId"], "blocked", code="fixture_block")
-        self.adapter.playlists["LM"] = [{"videoId": AUDIO}]
+        short = PlaylistScan([{"videoId": AUDIO}], [AUDIO], 2, False)
         clock = [100.0]
         acquire = self.adapter.acquire
 
@@ -393,8 +399,11 @@ class ServiceTests(unittest.TestCase):
             on_wait()
             return acquire(track, job, deadline)
 
-        with patch("service.time.monotonic", side_effect=lambda: clock[0]), patch.object(
-                self.adapter, "acquire", side_effect=slow_download):
+        with (
+            patch("service.time.monotonic", side_effect=lambda: clock[0]),
+            patch.object(self.adapter, "acquire", side_effect=slow_download),
+            patch.object(self.adapter, "scan_playlist", return_value=short),
+        ):
             self.assertEqual(self.run_cycle(), 1)
         self.assertEqual(self.adapter.pushes, [False, False])
         self.assertTrue(self.adapter.push_messages[0].startswith("in_progress "))
@@ -553,14 +562,14 @@ class CLITests(unittest.TestCase):
 
     def test_first_run_with_short_initial_snapshot_reports_shortfall_and_delivers(self):
         code, _, err = self.cli("sync", env={"OFFLINE_TEST_MODE": "short"})
-        self.assertEqual(code, 1, err)
-        self.assertIn("short_initial_snapshot", err)
+        self.assertEqual(code, 0, err)
+        self.assertIn("short_initial_snapshot returned=1 reported=2", err)
         state = State(self.root / "data")
         self.assertEqual(state.downloaded, {AUDIO})
         self.assertEqual(state.counts()["baseline"], 0)
         self.assertEqual(state.counts()["pending"], 0)
         self.assertFalse(state.summary(("LM",))["playlists"]["LM"]["baseline_complete"])
-        self.assertEqual((self.root / "pushed").read_text(), "down\n")
+        self.assertEqual((self.root / "pushed").read_text(), "up\n")
 
     def test_init_queues_full_snapshot_by_default_without_downloading(self):
         code, _, err = self.cli("init", env={"OFFLINE_TEST_MODE": "full"})

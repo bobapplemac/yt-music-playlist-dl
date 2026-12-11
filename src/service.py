@@ -80,8 +80,10 @@ def discover(config: Config, state: State, adapter: Adapter, deadline: float, st
                          playlist, "first_page" if complete is None else "full", len(rows), unavailable, count)
             if complete is False:
                 reason = "short_poll_snapshot" if initialized else "short_initial_snapshot"
-                LOG.warning("playlist=LM reason=%s", reason)
-                success = success and allow_short_liked
+                LOG.warning("playlist=%s reason=%s returned=%d reported=%s",
+                            playlist, reason, len(scan.rows), scan.reported_count)
+                if (initialize or dry) and not allow_short_liked:
+                    success = False
         except Failure as error:
             LOG.error("playlist=%s reason=%s", playlist, error.code)
             success = False

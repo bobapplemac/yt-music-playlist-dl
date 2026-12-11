@@ -102,6 +102,8 @@ After changing routine Liked Music polling, all 80 tests and the offline Compose
 
 With per-playlist JSON caches and `queue.state`, all 81 offline tests and the Compose smoke passed on AMD64 and ARM64. Fixtures verified unchanged heads, verified prepends, count and order anomalies, configurable sweep timing, migration from `pending.state`, and a restart after queue persistence but before the playlist checkpoint was written.
 
+The deployed `r5` worker reached the end of its Liked Music cursor sequence with 400 returned entries and a reported count of 445. The cause of the mismatch is unconfirmed. The health change passed all 81 tests on AMD64 and ARM64 using Docker with `--network none`, the edited source and tests mounted read-only at `/app` and `/offline-tests`, and `PYTHONPATH=/app python -m unittest discover -s /offline-tests -v`. Fixtures verified UP for both progress and terminal pushes after a clean short scan, and DOWN when a job was blocked during the same short scan. Live verification of the health change is pending.
+
 ## Release checklist
 
 - [x] Pass A01–A33 offline or with the reproducible container and Compose checks above.

@@ -34,7 +34,7 @@ On a routine poll, the worker checks the reported count and the first page. It s
 
 On first launch or when adding a playlist, the worker queues the initial entries by default. Set `SKIP_BACKFILL=true` before the first scan to record those items as a baseline and pick up future additions. The worker resumes existing queues with either setting. To stage the initial queue without acquiring media, run `init`. Use `init --backfill` to explicitly queue a new playlist when `SKIP_BACKFILL=true`.
 
-If a nonempty Liked Music scan ends cleanly before its reported count, the worker processes the rows it received. Status shows `last_full_scan_complete=false` and keeps the timestamp of the last complete scan. Kuma reports DOWN for a short full poll. An intentional first-page check leaves full-scan status unchanged. During initialization, `init --allow-short-liked-baseline` explicitly accepts the shortfall. Malformed or missing continuation pages fail the scan.
+If a nonempty Liked Music scan reaches the last page below its reported count, the worker logs both counts and processes the rows it received. Status shows `last_full_scan_complete=false` and keeps the timestamp of the last complete scan. Kuma stays UP if the rest of the cycle is healthy. An intentional first-page check leaves full-scan status unchanged. During manual initialization, `init --allow-short-liked-baseline` explicitly accepts the shortfall. Malformed or missing continuation pages fail the scan and report DOWN during a worker cycle.
 
 Removing a playlist from configuration preserves its history. Recreating the container after configuration changes preserves state when the same data bind is used.
 

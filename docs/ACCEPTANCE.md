@@ -30,7 +30,7 @@ All automated tests offline with fake playlist/catalog/acquisition/health adapte
 | A24 | Mixed success and error | One DOWN per cycle, successes committed |
 | A25 | Auth error / rate limit | No aggressive retries; deferred work; DOWN |
 | A26 | Kuma unreachable | Sanitized log, nonzero sync exit, state intact |
-| A27 | Empty successful poll | One UP heartbeat |
+| A27 | Empty successful poll or Liked Music pagination ends below the reported count | UP if otherwise healthy. Log both counts and preserve the last complete scan timestamp when the scan ends short |
 | A28 | SIGTERM during sleep/processing | Timely shutdown or recoverable journal; no partial publish |
 | A29 | Dry-run/status | No DB mutation, acquisition or health push |
 | A30 | Container build | Fresh Python dependency resolution, Deno/EJS/FFmpeg available, nonroot, no exposed ports or named volumes |
