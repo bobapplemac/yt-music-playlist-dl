@@ -1,5 +1,8 @@
 FROM denoland/deno:bin-2.6.0@sha256:e76562c56fbcbda664e9ca7dce0a934496401fe78c0f64d03f76b9b62b3064b8 AS deno
 FROM debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+ARG SOURCE_URL=https://github.com/bobapplemac/yt-music-playlist-dl
+LABEL org.opencontainers.image.source="${SOURCE_URL}"
+
 COPY --from=deno /deno /usr/local/bin/deno
 
 # Pin the signed Debian indexes as well as the base image. Disable their age
