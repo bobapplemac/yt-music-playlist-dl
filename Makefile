@@ -1,42 +1,40 @@
-.DEFAULT_GOAL := help
+.DEFAULT_GOAL := build
+
+-include Makefile.local
 
 DOCKER ?= docker
 IMAGE ?= ghcr.io/bobapplemac/yt-music-playlist-dl
-TAG ?= latest
 SOURCE_URL ?= https://github.com/bobapplemac/yt-music-playlist-dl
 
-.PHONY: help image build test smoke publish
+.PHONY: help build test smoke publish publish-beta
 
 help:
 	@printf '%s\n' \
 	  'Usage: make [target] [VARIABLE=value ...]' \
 	  '' \
 	  'Targets' \
-	  '  help       Show all targets and options (default).' \
-	  '  image      Build a Docker image from scratch.' \
-	  '  build      Alias for image.' \
-	  '  test       Build and run the tests in a network-disabled container.' \
-	  '  smoke      Build and check the deployment and publishing workflow offline.' \
-	  '  publish    Test the existing image and publish the next r-number release.' \
+	  '  build         Build local :build-amd64 and :build-arm64 images (default).' \
+	  '  help          Show all targets and options.' \
+	  '  test          Build and run offline tests on both platforms.' \
+	  '  smoke         Build and check both platforms and the release workflow offline.' \
+	  '  publish       Test both local images and publish the next combined official release.' \
+	  '  publish-beta  Test both local images and publish a combined beta.' \
 	  '' \
 	  'Options' \
 	  '  IMAGE           Image repository (default ghcr.io/bobapplemac/yt-music-playlist-dl).' \
-	  '  TAG             Image tag (default latest for local builds, r-number required to publish).' \
 	  '  SOURCE_URL      GitHub source URL for the image label (default this repo).' \
 	  '  DOCKER          Docker executable (default docker).' \
 	  '  DOCKER_COMPOSE_BIN  Optional standalone Compose executable for smoke.'
 
-image:
-	DOCKER="$(DOCKER)" sh scripts/image.sh image "$(IMAGE):$(TAG)" "$(SOURCE_URL)"
+build:
+	DOCKER="$(DOCKER)" sh scripts/image.sh build "$(IMAGE)" "$(SOURCE_URL)"
 
-build: image
+test: build
+	DOCKER="$(DOCKER)" sh scripts/image.sh test "$(IMAGE)"
 
-test: image
-	DOCKER="$(DOCKER)" sh scripts/image.sh test "$(IMAGE):$(TAG)"
-
-smoke: image
+smoke: build
 	sh tests/publish_smoke.sh
-	DOCKER="$(DOCKER)" DOCKER_COMPOSE_BIN="$(DOCKER_COMPOSE_BIN)" YTMUSIC_IMAGE="$(IMAGE):$(TAG)" sh tests/container_smoke.sh
+	DOCKER="$(DOCKER)" DOCKER_COMPOSE_BIN="$(DOCKER_COMPOSE_BIN)" sh scripts/image.sh smoke "$(IMAGE)"
 
-publish:
-	DOCKER="$(DOCKER)" sh scripts/image.sh publish "$(IMAGE):$(TAG)"
+publish publish-beta:
+	DOCKER="$(DOCKER)" sh scripts/image.sh "$@" "$(IMAGE)"

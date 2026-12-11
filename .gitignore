@@ -1,5 +1,7 @@
 /config.env
 /.env
+/Makefile.local
+/.release-builder/
 /data/
 /output/
 /.venv/

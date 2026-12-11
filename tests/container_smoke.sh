@@ -3,6 +3,7 @@ set -eu
 
 docker_bin="${DOCKER:-docker}"
 image="${YTMUSIC_IMAGE:-yt-music-playlist-dl:local}"
+test_platform="${YTMUSIC_TEST_PLATFORM:-}"
 unset YTMUSIC_IMAGE
 
 compose() {
@@ -27,11 +28,20 @@ services:
     network_mode: none
     pull_policy: never
 YAML
+case "$test_platform" in
+    '') ;;
+    linux/amd64|linux/arm64) printf '    platform: %s\n' "$test_platform" >> "$fixture/offline.yaml" ;;
+    *) printf 'Unsupported smoke platform: %s\n' "$test_platform" >&2; exit 1 ;;
+esac
 project="ytm-smoke-$(basename "$fixture" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9-')"
 export COMPOSE_PROJECT_NAME="$project"
 cd "$fixture"
 
-"$docker_bin" image inspect "$image" > image.json
+if [ -n "$test_platform" ]; then
+    "$docker_bin" image inspect --platform "$test_platform" "$image" > image.json
+else
+    "$docker_bin" image inspect "$image" > image.json
+fi
 compose config --format json > resolved.json
 python3 - <<'PY'
 import json
