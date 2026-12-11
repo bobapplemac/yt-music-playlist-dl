@@ -3,7 +3,6 @@ import json
 import logging
 import os
 import signal
-import sqlite3
 import sys
 import termios
 import time
@@ -14,7 +13,7 @@ from threading import Event
 
 from common import Busy, ConfigError, Failure, Interrupted, video_id
 from config import Config, local_data, private
-from delivery import Delivery, sync_dir, validate_output
+from delivery import sync_dir
 from runtime import BudgetSpent, Runtime
 from service import cycle, discover, terminal, worker_lock
 from source import snapshot_rows
@@ -39,11 +38,12 @@ def cli(argv: list[str] | None) -> argparse.Namespace:
                 "--allow-short-liked-baseline", action="store_true",
                 help="explicitly accept a Liked Music count shortfall after all cursor pages are read",
             )
+            command.add_argument("--backfill", action="store_true", help="queue all entries in new playlists")
     approve = commands.add_parser("approve-video", help="queue specific blocked videos for original audio")
     approve.add_argument("video_ids", metavar="VIDEO_ID", nargs="+")
     skip = commands.add_parser("skip-video", help="skip specific catalog blocks while retaining their history")
     skip.add_argument("video_ids", metavar="VIDEO_ID", nargs="+")
-    reconcile = commands.add_parser("reconcile", help="explicitly resolve a blocked or uncertain delivery")
+    reconcile = commands.add_parser("reconcile", help="resolve a retrying or blocked entry")
     reconcile.add_argument("delivery_id")
     action = reconcile.add_mutually_exclusive_group(required=True)
     action.add_argument("--mark-delivered", action="store_true")
@@ -146,13 +146,13 @@ def sync(config: Config, runtime: Runtime, stop: Event) -> int:
     with worker_lock(config):
         started = time.monotonic()
         try:
-            state = State(config.database)
-        except (OSError, sqlite3.Error, Failure):
+            state = State(config.data)
+        except (OSError, ConfigError, Failure) as error:
             sent = terminal(config, runtime, False, "state_unavailable", started, started + config.budget)
-            LOG.error("cycle=DOWN push=%s reason=state_unavailable", sent)
+            LOG.error("cycle=DOWN push=%s reason=%s", sent,
+                      error.code if isinstance(error, Failure) else "state_unavailable")
             return 1
-        with state:
-            return cycle(config, state, runtime, stop)
+        return cycle(config, state, runtime, stop)
 
 
 def dispatch(args: argparse.Namespace, config: Config, runtime: Runtime, stop: Event) -> int:
@@ -164,19 +164,19 @@ def dispatch(args: argparse.Namespace, config: Config, runtime: Runtime, stop: E
         print("Local dependencies and private playlist access passed. Media auth was not tested.")
         return 0
     if action in {"status", "dry-run"}:
-        with State(config.database, readonly=True) as state:
-            if action == "status":
-                print(json.dumps(state.summary(config.playlists), indent=2))
-                return 0
-            success, _ = discover(config, state, runtime, deadline, stop, dry=True)
-            return 0 if success else 1
+        state = State(config.data)
+        if action == "status":
+            print(json.dumps(state.summary(config.playlists), indent=2))
+            return 0
+        success, _ = discover(config, state, runtime, deadline, stop, dry=True)
+        return 0 if success else 1
     if action == "run":
         while not stop.is_set():
             try:
                 sync(config, runtime, stop)
             except Busy:
                 LOG.info("worker_busy")
-            except (OSError, sqlite3.Error):
+            except OSError:
                 LOG.error("state_or_lock_unavailable")
             stop.wait(config.poll)
         return 0
@@ -186,31 +186,31 @@ def dispatch(args: argparse.Namespace, config: Config, runtime: Runtime, stop: E
         if action == "auth":
             setup_auth(config)
             return 0
-        with State(config.database) as state:
-            if action == "init":
-                success, _ = discover(config, state, runtime, deadline, stop, initialize=True,
-                                      allow_short_liked=args.allow_short_liked_baseline)
-                return 0 if success else 1
-            if action == "backfill-liked":
-                if "LM" not in config.playlists or not state.initialized("LM"):
-                    raise Failure("liked_baseline_required")
-                # Read beyond the first window so repeats and newly liked IDs
-                # don't displace baseline entries from the requested batch.
-                rows, _ = snapshot_rows(runtime.snapshot("LM", 200, deadline), 200)
-                selected, queued = state.backfill_liked(rows, 100)
-                print(json.dumps({"selected": selected, "queued": queued, "already_tracked": selected - queued}))
-                return 0
-            if action == "approve-video":
-                print(json.dumps({"approved_and_queued": state.approve_videos(args.video_ids)}))
-                return 0
-            if action == "skip-video":
-                print(json.dumps({"skipped": state.skip_videos(args.video_ids)}))
-                return 0
-            if action == "reconcile":
-                if args.retry:
-                    validate_output(config)
-                Delivery(config, state).reconcile(args.delivery_id, mark=args.mark_delivered)
-                return 0
+        state = State(config.data)
+        if action == "init":
+            success, _ = discover(config, state, runtime, deadline, stop, initialize=True,
+                                  allow_short_liked=args.allow_short_liked_baseline, initialize_backfill=args.backfill)
+            return 0 if success else 1
+        if action == "backfill-liked":
+            if "LM" not in config.playlists or not state.initialized("LM"):
+                raise Failure("liked_baseline_required")
+            # Read beyond the first window so repeats and newly liked IDs
+            # don't displace baseline entries from the requested batch.
+            rows, _ = snapshot_rows(runtime.snapshot("LM", 200, deadline), 200)
+            selected, queued = state.backfill_liked(rows, 100)
+            print(json.dumps({"selected": selected, "queued": queued, "already_tracked": selected - queued}))
+            return 0
+        if action == "approve-video":
+            print(json.dumps({"approved_and_queued": state.review(args.video_ids, approve=True)}))
+            return 0
+        if action == "skip-video":
+            print(json.dumps({"skipped": state.review(args.video_ids, approve=False)}))
+            return 0
+        if action == "reconcile":
+            state.reconcile(args.delivery_id, mark=args.mark_delivered)
+            LOG.info("delivery=%s operator_action=%s", args.delivery_id,
+                     "mark_delivered" if args.mark_delivered else "retry")
+            return 0
     raise Failure("unknown_command")
 
 
@@ -246,7 +246,7 @@ def main(argv: list[str] | None = None) -> int:
         LOG.error("reason=%s", error.code)
     except (BudgetSpent, Interrupted, KeyboardInterrupt):
         LOG.error("interrupted_or_cycle_budget")
-    except (OSError, sqlite3.Error):
+    except OSError:
         LOG.error("state_or_local_io_error")
     return 1
 

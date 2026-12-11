@@ -5,12 +5,14 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
+from dataclasses import asdict
 from pathlib import Path
 from threading import Event
 from typing import Any
 
 from catalog import Track
 from common import Failure, Interrupted
+from media import MediaInfo
 
 
 class BudgetSpent(Exception):
@@ -86,10 +88,9 @@ class Runtime:
         return Track(**resolved) if resolved is not None else None
 
     def acquire(self, track: Track, job: Path, deadline: float,
-                *, on_wait: Callable[[], None] | None = None) -> tuple[Path, str, int | None]:
-        from dataclasses import asdict
-        name, codec, bitrate = self.call("media", [asdict(track), str(job)], deadline, on_wait=on_wait)
-        return job / name, codec, bitrate
+                *, on_wait: Callable[[], None] | None = None) -> tuple[Path, MediaInfo]:
+        name, audio = self.call("media", [asdict(track), str(job)], deadline, on_wait=on_wait)
+        return job / name, MediaInfo(**audio)
 
     def push(self, up: bool, message: str, elapsed: int, deadline: float) -> None:
         self.call("health", [up, message, elapsed], deadline, 8, terminal=True)

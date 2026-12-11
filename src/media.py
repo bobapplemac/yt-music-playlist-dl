@@ -2,6 +2,7 @@ import json
 import re
 import subprocess
 import unicodedata
+from dataclasses import dataclass
 from pathlib import Path
 
 from catalog import Track, seconds, within_duration
@@ -12,6 +13,16 @@ NATIVE = {
     "aac": (".m4a", "mov"), "alac": (".m4a", "mov"), "mp3": (".mp3", "mp3"),
     "opus": (".opus", "ogg"), "vorbis": (".ogg", "ogg"), "flac": (".flac", "flac"),
 }
+
+
+@dataclass(frozen=True)
+class MediaInfo:
+    codec: str
+    bitrate: int | None
+    duration: float
+    transcoded: bool
+    cover_width: int = 0
+    cover_height: int = 0
 
 
 def command(args: list[str], timeout: int = 30) -> bytes:
@@ -55,14 +66,15 @@ def filename(track: Track, suffix: str) -> str:
 
 
 def process(source: Path, folder: Path, track: Track, cover: bytes | None,
-            dimensions: tuple[int, int], *, mode: str, bitrate: str) -> tuple[Path, str, int | None]:
+            dimensions: tuple[int, int], *, mode: str, bitrate: str) -> tuple[Path, MediaInfo]:
     original_codec, _, duration, _ = probe(source, allow_video=track.original_video)
     if not within_duration(duration, track.duration):
         raise Failure("media_catalog_duration_mismatch")
     codec = original_codec if mode == "native" and original_codec in NATIVE else "mp3"
     suffix, container = NATIVE[codec]
     destination = folder / ("artifact" + suffix)
-    encode = ["-c:a", "copy"] if codec == original_codec else ["-c:a", "libmp3lame", "-b:a", bitrate]
+    transcoded = codec != original_codec
+    encode = ["-c:a", "libmp3lame", "-b:a", bitrate] if transcoded else ["-c:a", "copy"]
     command([
         "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-n", "-protocol_whitelist", "file,pipe",
         "-i", str(source), "-map", "0:a:0", "-map_metadata", "-1", "-map_chapters", "-1",
@@ -81,4 +93,5 @@ def process(source: Path, folder: Path, track: Track, cover: bytes | None,
         "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe",
         "-i", str(destination), "-map", "0:a:0", "-f", "null", "-",
     ])
-    return destination, codec, measured_bitrate
+    width, height = dimensions if cover is not None else (0, 0)
+    return destination, MediaInfo(codec, measured_bitrate, duration, transcoded, width, height)

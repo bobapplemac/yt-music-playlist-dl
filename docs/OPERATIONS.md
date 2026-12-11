@@ -28,7 +28,7 @@ The generated file is stored under `/data` with mode `0600`. Repeat the same pro
 
 This implementation uses manual browser authentication. Cookie export for yt-dlp is separate and optional. If present, the Netscape-format cookie file at `YTDLP_COOKIE_FILE` must be private and owned by the service UID. The worker uses a disposable copy for each job. `test-auth` checks FFmpeg, FFprobe, Deno, the pinned EJS package and a private Liked Music response. Media access remains untested by this command.
 
-Boolean values are `true` or `false`. List one or more IDs or YouTube/YouTube Music HTTPS playlist URLs separated by commas. Regular playlists always use full snapshots. Liked Music first initializes from all pages, then polls the first `LIKED_MUSIC_LIMIT` rows, up to 100. During outages or bursts, likes outside the window can be missed. Set `BACKFILL_EXISTING=true` before adding a new playlist only if the existing items should be eligible. `init` always baselines new playlists.
+Boolean values are `true` or `false`. List one or more IDs or YouTube/YouTube Music HTTPS playlist URLs separated by commas. Regular playlists always use full snapshots. Liked Music first initializes from all pages, then polls the first `LIKED_MUSIC_LIMIT` rows, up to 100. During outages or bursts, likes outside the window can be missed. Set `BACKFILL_EXISTING=true` before adding a new playlist only if the existing items should be eligible. `init` baselines new playlists by default. Use `init --backfill` to queue everything the initialization scan returns.
 
 If Liked Music supplies a nonempty set of pages but stops before the count in its header, normal initialization fails. To explicitly accept the available rows as a one-time baseline, run `init --allow-short-liked-baseline`. This option applies only to new Liked Music state. It still rejects missing or malformed continuation pages. Status records `baseline_complete=false` and the next poll uses the usual recent window. An older item outside the baseline can become eligible if it reappears in that window.
 
@@ -40,14 +40,14 @@ Removing a playlist from configuration preserves its history. Recreating the con
 |---|---|
 | `run` | Poll continuously, sleeping for `POLL_INTERVAL` after each cycle |
 | `sync` | Perform one polling and delivery cycle |
-| `init` | Baseline each new playlist without media acquisition or a health push |
+| `init [--backfill] [--allow-short-liked-baseline]` | Baseline new playlists or queue the initial scan with `--backfill`, without acquisition or a health push |
 | `backfill-liked` | Queue up to 100 of the most recent baseline IDs from the latest 200 Liked Music rows |
 | `approve-video VIDEO_ID [VIDEO_ID ...]` | Queue selected blocked videos for original audio |
 | `skip-video VIDEO_ID [VIDEO_ID ...]` | Mark selected catalog blocks skipped and preserve their reason and history |
 | `auth` | Write private browser credentials interactively |
 | `test-auth` | Check local dependencies and private playlist access |
 | `dry-run` | Print the unseen IDs and proposed disposition without writing state or acquiring |
-| `status` | Show playlist timestamps, track counts, last health outcome, journal attention, and recent reconciliation |
+| `status` | Show playlist timestamps, track counts, last health outcome, and retry or block reasons |
 | `reconcile DELIVERY_ID --mark-delivered` | Record an operator-confirmed delivery |
 | `reconcile DELIVERY_ID --retry` | Explicitly allow another try after verifying the destination and downstream state |
 
@@ -63,16 +63,17 @@ Set `KUMA_ENABLED=true` and `KUMA_PUSH_URL` to the generated HTTPS URL in your p
 
 When Liked Music itself is your download-intent signal, set `TRUST_LIKED_MUSIC=true`. Newly seen LM entries are eligible even when YouTube Music labels them as regular videos. The worker prefers a verified catalog match and otherwise takes audio from the original video. It uses the video title, falls back to the channel name for artist credit, and embeds a verified video thumbnail when available. If YouTube provides only a combined video and audio stream, the worker extracts the audio for delivery. This applies to new LM observations and does not opt baseline backfill or other playlists into the policy. Only enable this for likes you are authorized to download. `skip-video` records an operator decision without deleting history or counting the skipped track as a Kuma failure.
 
-Pending backlog alone can remain UP. Retries, blocked or uncertain work, and failed snapshots keep the result DOWN. Retries use capped exponential delay. An auth or rate-limit error defers additional work on the affected source until a later cycle. External operations are time-limited. Signals interrupt blocking runtime workers and prevent new jobs. Filesystem calls in an unresponsive kernel mount may still outlive the userspace deadline.
+Pending backlog alone can remain UP. Retries, blocked work, and failed snapshots keep the result DOWN. Retries use capped exponential delay. An auth or rate-limit error defers additional work on the affected source until a later cycle. External operations are time-limited. Signals interrupt blocking runtime workers and prevent new jobs. Filesystem calls in an unresponsive kernel mount may still outlive the userspace deadline.
 
-## Delivery recovery
+## Inspect state and retry delivery
 
-Delivery means the application successfully handed the file to the watch directory. Import and upgrades are handled independently. The app flushes the completed stage and records its expected destination and SHA-256 before publishing. If it restarts with a prepared journal, it verifies a matching destination or resumes from a matching stage. A different destination blocks the job. If both paths are gone, the importer may have consumed the file between rename and state commit. The app reports `uncertain_delivery` and waits for operator reconciliation.
+`data/downloaded.state` is the global list of completed video IDs. A new handoff records the artist, title and available album details, final duration and codec, approximate container bitrate, whether the audio was preserved or transcoded, cover dimensions when embedded, UTC handoff time, and filename. The bitrate is measured from the finished container, which can include artwork and tags. A separate original video ID uses a short `alias_of=<canonical-ID>` comment. Only the ID is used for deduplication, and the delivered count in `status` and Kuma includes alias IDs.
 
-1. Use `status` to obtain the delivery ID, staged and final relative paths, digest, and reason.
-2. Check importer history and the library. If handoff is confirmed, use `reconcile ID --mark-delivered`.
-3. When you have established there is no downstream copy and want another handoff, resolve any destination conflict and use `reconcile ID --retry`. This flag is explicit authorization to try again. The command rejects a present destination or a mismatched stage. An intact prepared artifact is reused. When no journal exists, use the blocked job's original video ID to clear a retry cap.
-4. Run `sync` or wait for the next worker cycle.
+`data/pending.state` has one JSON line per queued job, blocked entry, or retained skip or ignore decision. Its records hold source metadata and retry details. Its comment lines hold playlist baselines and the latest health outcome. Both state files have mode `0600`. Stop the worker before editing or copying the files together.
+
+A delivery is recorded after the completed file is moved into the watch folder. If the worker is interrupted before recording it, the job remains queued. A retry leaves an identical file already at the destination in place and blocks on a different file. If the importer already consumed the file, the retry may hand it off again.
+
+Use `status` to find a retrying or blocked ID. Check importer history before using `reconcile ID --mark-delivered`. To try again, resolve any conflicting destination and use `reconcile ID --retry`. Then run `sync` or wait for the worker.
 
 Always retain the original downstream file when testing upgrade eligibility. If native imports work but downstream upgrade requires MP3, set `AUDIO_MODE=mp3` for future jobs after testing. MP3 conversion uses 320 kbps and cannot improve fidelity. The default preserves supported codecs, including remuxing WebM Opus to Ogg Opus. The pipeline compares container duration with catalog duration using the greater of five seconds or three percent and fully decodes the output. Missing required catalog fields block publication. Disc numbering is omitted because the verified catalog shape provides no reliable values.
 
@@ -106,4 +107,14 @@ If an upload is interrupted, rerun the same publish command with the original `:
 
 For development without Docker, install `requirements.in` in a Python 3.13 virtualenv and put FFmpeg, FFprobe and Deno 2.6 or later on PATH. Run `PYTHONPATH=src python -m unittest discover -s tests -v`.
 
-Back up the SQLite file with SQLite's backup API or stop the service before a filesystem copy. Keep credentials separate from backups unless the backup destination is authorized for secrets. A stopped state directory can be restored with its original owner and modes. Preserve the state on updates. For an intentional reset, make a backup and use a fresh data directory. Backfill against existing library contents can create duplicates.
+## Start a fresh pull
+
+Stop the worker and back up both state files together before resetting. For a deployment coming from SQLite, archive `state.db` outside the active data directory or use a fresh data directory with the required credentials. The worker refuses to start with a legacy `state.db` in the active directory so it cannot silently forget earlier work. Keep credential backups private and preserve the original owner and file modes.
+
+With fresh state, use the following command before starting the worker. Add `--allow-short-liked-baseline` only if you accept the rows returned by a valid Liked Music scan that ends before the reported count.
+
+```sh
+docker compose run --rm yt-music-playlist-dl init --backfill
+```
+
+The command queues the full scan and leaves delivery for the next worker cycle. Plan for collisions with files still in the watch folder and possible duplicates in the downstream library. A verified catalog source or original video is selected using the active playlist policy.

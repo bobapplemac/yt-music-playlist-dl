@@ -18,9 +18,10 @@ from catalog import Track
 from common import Failure
 from common import __file__ as common_file
 from config import Config
-from delivery import Delivery, rename_noreplace, validate_output
+from delivery import rename_noreplace, validate_output
 from health import push_url
-from service import cycle
+from media import MediaInfo
+from service import cycle, delivery_comment
 from state import State
 from test_discovery import song
 from test_media import ART_URL, AUDIO, VIDEO
@@ -55,13 +56,13 @@ class FixtureAdapter:
         if identifier in self.resolve_error:
             raise self.resolve_error[identifier]
         return Track(AUDIO if identifier == VIDEO else identifier, "Song", ("Artist",), "Compilation",
-                     ("Various Artists",), 2, (ART_URL,))
+                     ("Various Artists",), 2, (ART_URL,), 4, 19, "2025")
 
     def acquire(self, track, job, deadline, *, on_wait=None):
         self.downloads.append(track.canonical)
         file = job / "artifact.m4a"
         file.write_bytes(b"offline acquisition adapter fixture")
-        return file, "aac", 24000
+        return file, MediaInfo("aac", 24000, 2.125, False, 64, 64)
 
     def push(self, up, message, elapsed, deadline):
         self.pushes.append(up)
@@ -86,22 +87,10 @@ class ServiceTests(unittest.TestCase):
         self.cfg = Config.load(self.env)
         previous = os.umask(0o077)
         self.addCleanup(os.umask, previous)
-        self.state = State(self.cfg.database)
-        self.addCleanup(self.state.db.close)
+        self.state = State(self.cfg.data)
         self.stop = Event()
         self.adapter = FixtureAdapter()
-        self.delivery = Delivery(self.cfg, self.state)
         self.final = self.cfg.incoming / FINAL
-
-    def stage(self, *, prepare=True):
-        self.state.snapshot("LM", [{"videoId": AUDIO}], backfill=True)
-        self.state.associate(AUDIO, AUDIO)
-        folder = Path(tempfile.mkdtemp(prefix=".ytm-job-", dir=self.cfg.staging))
-        source = folder / "artifact.m4a"
-        source.write_bytes(b"complete offline fixture")
-        if prepare:
-            self.delivery.prepare(AUDIO, source, FINAL)
-        return source
 
     def run_cycle(self):
         return cycle(self.cfg, self.state, self.adapter, self.stop)
@@ -111,8 +100,10 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.run_cycle(), 0)
         self.assertEqual(self.adapter.downloads, [AUDIO])
         self.assertEqual(self.state.counts()["delivered"], 2)
-        with State(self.cfg.database) as reopened:
-            self.assertEqual(cycle(self.cfg, reopened, self.adapter, self.stop), 0)
+        canonical, alias = (self.data / "downloaded.state").read_text().splitlines()
+        self.assertTrue(canonical.startswith(f"{AUDIO} # Artist - Song | album=Compilation"))
+        self.assertEqual(alias, f"{VIDEO} # alias_of={AUDIO}")
+        self.assertEqual(cycle(self.cfg, State(self.cfg.data), self.adapter, self.stop), 0)
         self.assertEqual(self.adapter.downloads, [AUDIO])
 
     def test_trust_applies_only_to_new_liked_observations(self):
@@ -133,16 +124,41 @@ class ServiceTests(unittest.TestCase):
             with self.assertLogs("service", "ERROR"):
                 self.assertEqual(self.run_cycle(), 1)
         self.assertEqual(list(self.cfg.incoming.iterdir()), [])
-        self.assertEqual(self.state.track(AUDIO)["status"], "retry")
-        self.assertEqual(self.state.track(AUDIO)["last_error_code"], "artwork_invalid_image")
+        self.assertEqual(self.state.jobs.get(AUDIO)["status"], "retry")
+        self.assertEqual(self.state.jobs.get(AUDIO)["last_error_code"], "artwork_invalid_image")
 
     def test_A17_only_complete_artifact_is_published_with_mode(self):
-        source = self.stage()
-        self.assertEqual(list(self.cfg.incoming.iterdir()), [])
-        self.delivery.publish(self.delivery.row(AUDIO))
-        self.assertEqual(self.final.read_bytes(), b"complete offline fixture")
+        self.adapter.playlists["LM"] = [{"videoId": AUDIO}]
+        acquire = self.adapter.acquire
+
+        def stage(*args, **kwargs):
+            result = acquire(*args, **kwargs)
+            self.assertEqual(list(self.cfg.incoming.iterdir()), [])
+            self.assertFalse((self.data / "downloaded.state").exists())
+            return result
+
+        with patch.object(self.adapter, "acquire", side_effect=stage), \
+                patch("service.time.strftime", return_value="2026-12-11T15:38:28Z"):
+            self.assertEqual(self.run_cycle(), 0)
+        self.assertEqual(self.final.read_bytes(), b"offline acquisition adapter fixture")
         self.assertEqual(self.final.stat().st_mode & 0o777, 0o640)
-        self.assertFalse(source.exists())
+        self.assertEqual((self.data / "downloaded.state").read_text(),
+                         f"{AUDIO} # Artist - Song | album=Compilation | album_artist=Various Artists | "
+                         "year=2025 | track=4/19 | duration=2.1s | codec=aac | bitrate≈24 kb/s | "
+                         f"audio=preserved | cover=64x64 | delivered_at=2026-12-11T15:38:28Z | file={FINAL}\n")
+
+    def test_delivery_comment_preserves_late_fields_and_omits_unknown_metadata(self):
+        track = Track(AUDIO, "Song | " + "a" * 500, ("An artist",), "Local single", ("An artist",),
+                      2, (), local_single_album=True)
+        comment = delivery_comment(track, MediaInfo("mp3", None, 2, True), FINAL)
+        self.state.complete(AUDIO, AUDIO, comment)
+        line = (self.data / "downloaded.state").read_text()
+        self.assertIn(r"Song \|", line)
+        self.assertIn("album_source=single_title_fallback", line)
+        self.assertIn("audio=transcoded | cover=none", line)
+        self.assertTrue(line.endswith(f" | file={FINAL}\n"))
+        for unused in ("album_artist=", "year=", "track=", "bitrate", "checksum"):
+            self.assertNotIn(unused, line)
 
     def test_A18_fail_closed_on_mount_or_permission_errors(self):
         for injected, reason in ((errno.EXDEV, "output_cross_device"),
@@ -158,45 +174,61 @@ class ServiceTests(unittest.TestCase):
         self.assertFalse(self.cfg.incoming.exists())
         self.assertEqual(self.adapter.downloads, [])
 
-    def test_A19_restart_with_prepared_artifact(self):
-        self.stage()
-        self.assertEqual(self.run_cycle(), 0)
-        self.assertTrue(self.final.exists())
-        self.assertEqual(self.state.track(AUDIO)["status"], "delivered")
-        self.assertEqual(self.adapter.downloads, [])
-
-    def test_A20_rename_then_crash_before_commit(self):
-        staged = self.stage()
-        with patch.object(self.delivery, "settle", side_effect=RuntimeError("crash")):
+    def test_A19_interruption_before_rename_retries_after_reopen(self):
+        self.adapter.playlists["LM"] = [{"videoId": AUDIO}]
+        with patch("service.publish", side_effect=RuntimeError("crash")):
             with self.assertRaises(RuntimeError):
-                self.delivery.publish(self.delivery.row(AUDIO))
-        self.assertFalse(staged.exists())
-        self.assertTrue(self.final.exists())
-        self.assertEqual(self.delivery.row(AUDIO)["phase"], "prepared")
+                self.run_cycle()
+        self.assertFalse(self.final.exists())
+        self.state = State(self.data)
+        self.adapter.playlists["LM"] = []
         self.assertEqual(self.run_cycle(), 0)
-        self.assertEqual(self.state.track(AUDIO)["status"], "delivered")
+        self.assertTrue(self.final.exists())
+        self.assertIn(AUDIO, self.state.downloaded)
+        self.assertEqual(self.adapter.downloads, [AUDIO, AUDIO])
+
+    def test_A20_rename_then_crash_before_recording(self):
+        self.adapter.playlists["LM"] = [{"videoId": AUDIO}]
+        with patch.object(self.state, "complete", side_effect=RuntimeError("crash")):
+            with self.assertRaises(RuntimeError):
+                self.run_cycle()
+        original = self.final.stat().st_ino
+        self.state = State(self.data)
+        self.assertEqual(self.run_cycle(), 0)
+        self.assertIn(AUDIO, self.state.downloaded)
+        self.assertEqual(self.final.stat().st_ino, original)
+
+    def test_downloaded_record_wins_if_pending_cleanup_is_interrupted(self):
+        self.state.snapshot("LM", [{"videoId": AUDIO}], backfill=True)
+        with patch.object(self.state, "save_pending", side_effect=RuntimeError("crash")):
+            with self.assertRaises(RuntimeError):
+                self.state.complete(AUDIO, AUDIO, "Artist - Song")
+        self.state = State(self.data)
+        self.adapter.playlists["LM"] = [{"videoId": AUDIO}]
+        self.assertEqual(self.run_cycle(), 0)
+        self.assertIn(AUDIO, self.state.downloaded)
+        self.assertEqual(self.state.jobs, {})
         self.assertEqual(self.adapter.downloads, [])
 
-    def test_A21_watcher_consumed_then_restart(self):
-        staged = self.stage()
-        rename_noreplace(staged, self.final)
+    def test_A21_watcher_consumed_before_recording_may_get_another_handoff(self):
+        self.adapter.playlists["LM"] = [{"videoId": AUDIO}]
+        with patch.object(self.state, "complete", side_effect=RuntimeError("crash")):
+            with self.assertRaises(RuntimeError):
+                self.run_cycle()
         self.final.unlink()
-        with self.assertLogs("delivery", "ERROR"):
-            self.assertEqual(self.run_cycle(), 1)
-        self.assertEqual(self.state.track(AUDIO)["status"], "uncertain_delivery")
-        self.assertEqual(self.run_cycle(), 1)
-        self.assertEqual(self.adapter.pushes, [False, False])
-        self.assertEqual(self.adapter.downloads, [])
+        self.state = State(self.data)
+        self.assertEqual(self.run_cycle(), 0)
+        self.assertTrue(self.final.exists())
+        self.assertEqual(self.adapter.downloads, [AUDIO, AUDIO])
 
     def test_A22_conflict_is_never_overwritten(self):
-        staged = self.stage()
+        self.adapter.playlists["LM"] = [{"videoId": AUDIO}]
         self.final.write_bytes(b"existing fixture")
-        with self.assertLogs("delivery", "ERROR"):
+        with self.assertLogs("service", "ERROR"):
             self.assertEqual(self.run_cycle(), 1)
         self.assertEqual(self.final.read_bytes(), b"existing fixture")
-        self.assertTrue(staged.exists())
-        self.assertEqual(self.state.track(AUDIO)["status"], "blocked")
-        self.assertEqual(self.adapter.downloads, [])
+        self.assertEqual(self.state.jobs[AUDIO]["status"], "blocked")
+        self.assertNotIn(AUDIO, self.state.downloaded)
 
     def test_A24_success_commits_with_one_down_push(self):
         regular = "PLregular123"
@@ -218,7 +250,7 @@ class ServiceTests(unittest.TestCase):
         self.adapter.resolve_error[song(1)["videoId"]] = Failure("media_rate_limited", defer="media")
         with self.assertLogs("service", "ERROR"):
             self.assertEqual(self.run_cycle(), 1)
-        self.assertEqual(self.state.track(song(2)["videoId"])["status"], "pending")
+        self.assertEqual(self.state.jobs.get(song(2)["videoId"])["status"], "pending")
         self.assertEqual(self.adapter.downloads, [])
 
     def test_slow_download_sends_progress_then_one_terminal_heartbeat(self):
@@ -288,37 +320,29 @@ class ServiceTests(unittest.TestCase):
         self.adapter.resolve_error = {song(1)["videoId"]: Failure("fixture_temporary")}
         self.cfg = replace(self.cfg, retry_initial=5, retry_max=8, max_attempts=3)
         for i, delay in enumerate((5, 8, 8), 1):
-            self.state.db.execute("UPDATE tracks SET next_attempt_at=0 WHERE original_id=?", (song(1)["videoId"],))
+            if i > 1:
+                self.state.jobs[song(1)["videoId"]]["next_attempt_at"] = 0
             with self.assertLogs("service", "ERROR"):
                 self.assertEqual(self.run_cycle(), 1)
-            row = self.state.track(song(1)["videoId"])
+            row = self.state.jobs.get(song(1)["videoId"])
             self.assertEqual(row["attempts"], i)
             self.assertAlmostEqual(row["next_attempt_at"] - time.time(), delay, delta=1)
         self.assertEqual(row["status"], "blocked")
         self.assertEqual(self.adapter.pushes, [True, False, False, False])
 
-    def test_A33_conflict_retry_audited_and_explicit_mark(self):
-        self.stage()
+    def test_A33_retry_conflict_or_mark_delivered(self):
+        self.adapter.playlists["LM"] = [{"videoId": AUDIO}]
         self.final.write_bytes(b"conflict")
-        self.run_cycle()
-        with self.assertRaisesRegex(Failure, "delivery_retry_requires_absent_destination"):
-            self.delivery.reconcile(AUDIO, mark=False)
-        self.final.unlink()
-        self.delivery.reconcile(AUDIO, mark=False)
+        self.assertEqual(self.run_cycle(), 1)
+        self.state.reconcile(AUDIO, mark=False)
+        self.assertEqual(self.run_cycle(), 1)
+        self.assertEqual(self.final.read_bytes(), b"conflict")
+        self.state.reconcile(AUDIO, mark=True)
         self.assertEqual(self.run_cycle(), 0)
-        self.assertEqual(self.adapter.downloads, [])
-        self.assertEqual(self.state.db.execute("SELECT action FROM reconciliation").fetchone()[0], "retry")
+        self.assertEqual(self.adapter.downloads, [AUDIO, AUDIO])
+        self.assertIn(AUDIO, State(self.data).downloaded)
         with self.assertRaisesRegex(Failure, "delivery_not_reconcilable"):
-            self.delivery.reconcile(AUDIO, mark=True)
-
-    def test_A33_mark_uncertain_delivery_without_duplicate(self):
-        self.stage().unlink()
-        self.run_cycle()
-        self.delivery.reconcile(AUDIO, mark=True)
-        self.assertEqual(self.run_cycle(), 0)
-        self.assertEqual(self.state.track(AUDIO)["status"], "delivered")
-        self.assertFalse(self.final.exists())
-        self.assertEqual(self.adapter.downloads, [])
+            self.state.reconcile(AUDIO, mark=True)
 
 
 class CLITests(unittest.TestCase):
@@ -371,14 +395,14 @@ class CLITests(unittest.TestCase):
         self.assertEqual((self.root / "pushed").read_text(), "up\n")
 
     def test_A24_unavailable_state_sends_one_down(self):
-        path = self.root / "data" / "state.db"
-        path.write_bytes(b"corrupt synthetic SQLite fixture")
+        path = self.root / "data" / "pending.state"
+        path.write_bytes(b"corrupt synthetic text state fixture")
         path.chmod(0o600)
         code, _, err = self.cli("sync")
         self.assertEqual(code, 1)
-        self.assertIn("state_unavailable", err)
+        self.assertIn("invalid_text_state", err)
         self.assertEqual((self.root / "pushed").read_text(), "down\n")
-        self.assertEqual(path.read_bytes(), b"corrupt synthetic SQLite fixture")
+        self.assertEqual(path.read_bytes(), b"corrupt synthetic text state fixture")
 
     def test_A28_signal_wakes_sleep_and_interrupts_processing(self):
         worker = self.cli("run", wait=True)
@@ -409,13 +433,26 @@ class CLITests(unittest.TestCase):
         self.assertEqual(list(data.iterdir()), [])
         self.assertFalse((self.root / "pushed").exists())
         self.assertEqual(self.cli("init", env={"OFFLINE_TEST_MODE": "read"})[0], 0)
-        before = (data / "state.db").read_bytes()
+        before = (data / "pending.state").read_bytes()
         self.assertEqual(self.cli("dry-run")[0], 0)
         code, output, err = self.cli("status")
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(output)["tracks"]["pending"], 0)
-        self.assertEqual((data / "state.db").read_bytes(), before)
+        self.assertEqual((data / "pending.state").read_bytes(), before)
         self.assertFalse((self.root / "pushed").exists())
+
+    def test_fresh_short_full_backfill_queues_without_downloading(self):
+        code, _, err = self.cli("init", "--backfill", "--allow-short-liked-baseline",
+                                env={"OFFLINE_TEST_MODE": "full_short"})
+        self.assertEqual(code, 0, err)
+        state = State(self.root / "data")
+        self.assertEqual(len(state.jobs), 175)
+        self.assertEqual(state.jobs[AUDIO]["status"], "pending")
+        self.assertTrue(state.jobs[AUDIO]["liked"])
+        self.assertFalse(state.summary(("LM",))["playlists"]["LM"]["baseline_complete"])
+        self.assertFalse((self.root / "pushed").exists())
+        self.assertFalse((self.root / "data" / "downloaded.state").exists())
+        self.assertFalse(list((self.root / "output" / "import").iterdir()))
 
     def test_opt_in_short_liked_initialization_is_forward_only(self):
         code, _, err = self.cli("init", "--allow-short-liked-baseline")

@@ -47,9 +47,9 @@ The build used the signed Debian indexes at archive timestamp `20261207T000000Z`
 | A16 | Pass | Hostile metadata produced a bounded filename. Untrusted artwork hosts were rejected and subprocess arguments were never shell-interpolated |
 | A17 | Pass | The local import directory contained no stage file. Atomic publication exposed the complete 0640 artifact |
 | A18 | Pass | Missing mount paths and injected EXDEV, permission and unsupported-rename failures stopped work. Compose rejected a missing bind source |
-| A19 | Pass | A matching prepared stage published after restart |
-| A20 | Pass | Injected crash after rename left a matching final file which recovered without reacquisition |
-| A21 | Pass | Removing the published file before state commit led to uncertain delivery and DOWN without another publication |
+| A19 | Pass | An interrupted job stayed queued across restart. It was reacquired and handed off |
+| A20 | Pass | After interruption between rename and recording, a byte-identical retry recorded the handoff without replacing the existing file |
+| A21 | Pass | A simulated fast importer consumed an unrecorded handoff. The restarted worker delivered again. A saved downloaded ID suppressed a stale queue record |
 | A22 | Pass | A destination conflict preserved both the existing file and staged artifact |
 | A23 | Pass | Concurrent CLI sync returned exit 3 while the first process held the lock. Only the lock holder attempted a heartbeat |
 | A24 | Pass | The successful job committed in a mixed cycle with one DOWN. Unavailable state also produced one DOWN |
@@ -61,7 +61,7 @@ The build used the signed Debian indexes at archive timestamp `20261207T000000Z`
 | A30 | Pass | Hash-locked build, dependency and EJS load checks, offline suite and Compose smoke passed on Linux amd64 |
 | A31 | Pass | Invalid configuration and synthetic invalid browser headers failed without printing the credential value |
 | A32 | Pass | A real subprocess hit the cycle deadline. Normal backlog stayed UP, exponential retry was capped, and unresolved retries stayed DOWN |
-| A33 | Pass | Reconciliation required an explicit action, rejected retry over a conflict, reused a valid stage and audited both retry and mark-delivered |
+| A33 | Pass | Explicit retry preserved a conflicting destination. Marking the handoff delivered recorded the ID and stopped further attempts |
 | A34 | Pending | No authorized DroppedNeedle instance was used |
 
 ## Authorized test deployment
@@ -81,6 +81,12 @@ The worker's terminal Kuma UP and DOWN pushes were acknowledged during the test 
 ### Trusted Liked Music video fallback
 
 All 64 tests passed with the edited source and tests mounted read-only in the published `r1` runtime and Docker networking disabled. Synthetic fixtures verified regular-video eligibility, channel and title tags, thumbnail selection and embedding, audio extraction from a combined stream, and delivery when a thumbnail is unavailable. Live validation of this change is pending.
+
+### File-based state
+
+A cache-free local build passed all 66 network-disabled unit and integration tests. The disposable Compose smoke and offline publishing guards passed independently. The CLI test queued all 175 rows in a synthetic short Liked Music initialization with explicit backfill. Fault tests exercised failure before handoff, failure after handoff before the downloaded list was saved, and restart after recording success before rewriting the queue. A fixture verified that the worker leaves a legacy `state.db` untouched and requires an explicit cutover. Live cutover and the fresh pull are pending.
+
+With the delivery comments added, all 67 tests passed with the edited source mounted read-only in the `r2` runtime and Docker networking disabled. The tests read back comments from a synthetic handoff, checked short alias records and missing optional fields, and verified the reported media properties against generated audio and artwork.
 
 ## Release checklist
 

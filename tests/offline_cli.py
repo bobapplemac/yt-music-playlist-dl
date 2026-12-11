@@ -5,6 +5,7 @@ from pathlib import Path
 
 import main
 from common import Interrupted
+from test_discovery import song
 from test_service import AUDIO, FixtureAdapter
 
 ROOT = Path(os.environ["OFFLINE_TEST_ROOT"])
@@ -25,6 +26,8 @@ class OfflineAdapter(FixtureAdapter):
                 time.sleep(0.01)
 
     def liked_baseline(self, deadline):
+        if MODE == "full_short":
+            return [{"videoId": AUDIO}] + [song(index) for index in range(174)], False
         return [{"videoId": AUDIO}], False
 
     def acquire(self, track, job, deadline, *, on_wait=None):

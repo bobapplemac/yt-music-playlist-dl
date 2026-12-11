@@ -1,263 +1,249 @@
 import json
-import sqlite3
+import math
+import os
 import time
-from contextlib import contextmanager
 from pathlib import Path
-from collections.abc import Iterator
+from tempfile import NamedTemporaryFile
 from typing import Any
 
-from common import Failure, utc
+from catalog import label
+from common import Failure, utc, video_id
 from config import private
 
 REVIEWABLE = {"unsupported_catalog_type", "omv_no_confident_match"}
+STATUSES = ("pending", "retry", "blocked", "ignored_non_music", "skipped")
+ATTENTION = {"retry", "blocked"}
 
-SCHEMA = """
-CREATE TABLE playlists (
-    id TEXT PRIMARY KEY, initialized_at REAL NOT NULL, last_success_at REAL NOT NULL,
-    baseline_complete INTEGER NOT NULL DEFAULT 1 CHECK (baseline_complete IN (0, 1))
-);
-CREATE TABLE observations (
-    playlist_id TEXT NOT NULL REFERENCES playlists(id), original_id TEXT NOT NULL,
-    first_seen_at REAL NOT NULL, disposition TEXT NOT NULL,
-    PRIMARY KEY (playlist_id, original_id)
-);
-CREATE TABLE canonical_jobs (
-    canonical_id TEXT PRIMARY KEY, status TEXT NOT NULL, delivery_id TEXT UNIQUE NOT NULL,
-    artifact_hash TEXT, artifact_path TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL
-);
-CREATE TABLE tracks (
-    original_id TEXT PRIMARY KEY, canonical_id TEXT REFERENCES canonical_jobs(canonical_id),
-    status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at REAL NOT NULL,
-    last_error_code TEXT, first_seen_at REAL NOT NULL, updated_at REAL NOT NULL,
-    evidence TEXT NOT NULL, approved_video_at REAL
-);
-CREATE TABLE delivery_journal (
-    delivery_id TEXT PRIMARY KEY REFERENCES canonical_jobs(delivery_id), phase TEXT NOT NULL,
-    staged_name TEXT NOT NULL, final_name TEXT NOT NULL, digest TEXT NOT NULL, updated_at REAL NOT NULL
-);
-CREATE TABLE reconciliation (
-    id INTEGER PRIMARY KEY, delivery_id TEXT NOT NULL, action TEXT NOT NULL, at REAL NOT NULL
-);
-CREATE TABLE health (
-    id INTEGER PRIMARY KEY CHECK (id = 1), outcome TEXT NOT NULL, push TEXT NOT NULL, at REAL NOT NULL
-);
-CREATE INDEX due_tracks ON tracks(status, next_attempt_at, first_seen_at);
-"""
+
+def read_state(path: Path) -> str:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return ""
+    private(path)
+    return path.read_text(encoding="utf-8")
+
+
+def replace_state(path: Path, content: str) -> None:
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, prefix=".ytm-state-",
+                            delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(temporary, path)
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 class State:
-    def __init__(self, path: Path, *, readonly: bool = False) -> None:
-        present = path.exists() or path.is_symlink()
-        if present:
-            private(path)
-        self.db = sqlite3.connect(
-            (path.as_uri() + "?mode=ro") if readonly and present else (":memory:" if readonly else path),
-            uri=readonly and present, isolation_level=None, timeout=1,
-        )
-        self.db.row_factory = sqlite3.Row
-        self.db.execute("PRAGMA foreign_keys=ON")
-        self.db.execute("PRAGMA trusted_schema=OFF")
-        version = self.db.execute("PRAGMA user_version").fetchone()[0]
-        if not readonly:
-            self.db.execute("PRAGMA journal_mode=DELETE")
-            self.db.execute("PRAGMA synchronous=EXTRA")
-        if version == 0 and (not readonly or not present):
-            self.db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nPRAGMA user_version=3;\nCOMMIT;")
-        elif version in (1, 2, 3):
-            if not readonly and version < 3:
-                with self.transaction():
-                    if version == 1:
-                        self.db.execute(
-                            "ALTER TABLE playlists ADD COLUMN baseline_complete INTEGER NOT NULL DEFAULT 1 "
-                            "CHECK (baseline_complete IN (0, 1))"
-                        )
-                    self.db.execute("ALTER TABLE tracks ADD COLUMN approved_video_at REAL")
-                    self.db.execute("PRAGMA user_version=3")
-        else:
-            self.db.close()
-            raise Failure("unsupported_state_schema_version", blocked=True)
+    """Loaded under the worker lock for writes. Both files can be read without a lock."""
 
-    def __enter__(self) -> "State":
-        return self
-
-    def __exit__(self, *_: object) -> None:
-        self.db.close()
-
-    @contextmanager
-    def transaction(self) -> Iterator[None]:
-        self.db.execute("BEGIN IMMEDIATE")
+    def __init__(self, data: Path) -> None:
+        self.downloaded_path = data / "downloaded.state"
+        self.pending_path = data / "pending.state"
+        self.downloaded: set[str] = set()
+        self.jobs: dict[str, dict[str, Any]] = {}
+        self.playlists: dict[str, dict[str, Any]] = {}
+        self.last_health: dict[str, Any] | None = None
+        if (data / "state.db").exists() or (data / "state.db").is_symlink():
+            raise Failure("archive_legacy_state_db_before_starting")
         try:
-            yield
-            self.db.commit()
-        except BaseException:
-            self.db.rollback()
-            raise
+            self.downloaded_text = read_state(self.downloaded_path)
+            for line in self.downloaded_text.splitlines():
+                identifier = line.partition("#")[0].strip()
+                if identifier:
+                    if not video_id(identifier):
+                        raise ValueError
+                    self.downloaded.add(identifier)
+            for line in read_state(self.pending_path).splitlines():
+                if line.startswith("# playlist "):
+                    playlist = json.loads(line.removeprefix("# playlist "))
+                    identifier = playlist.pop("id")
+                    baseline = playlist["baseline"]
+                    if (not isinstance(identifier, str) or identifier in self.playlists
+                            or not isinstance(baseline, list) or not all(map(video_id, baseline))
+                            or type(playlist["baseline_complete"]) is not bool
+                            or not math.isfinite(playlist["initialized_at"])
+                            or not math.isfinite(playlist["last_success_at"])):
+                        raise ValueError
+                    playlist["baseline"] = set(baseline)
+                    self.playlists[identifier] = playlist
+                elif line.startswith("# health "):
+                    self.last_health = json.loads(line.removeprefix("# health "))
+                elif line.strip() and not line.lstrip().startswith("#"):
+                    job = json.loads(line)
+                    identifier = job["original_id"]
+                    if (not video_id(identifier) or identifier in self.jobs or
+                            job["evidence"]["videoId"] != identifier or job["status"] not in STATUSES
+                            or type(job["attempts"]) is not int or job["attempts"] < 0
+                            or not math.isfinite(job["next_attempt_at"])
+                            or (job.get("canonical_id") is not None and not video_id(job["canonical_id"]))):
+                        raise ValueError
+                    if identifier not in self.downloaded:
+                        self.jobs[identifier] = job
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
+            raise Failure("invalid_text_state") from None
+
+    def save_pending(self) -> None:
+        lines = ["# yt-music-playlist-dl pending state"]
+        for identifier, playlist in self.playlists.items():
+            record = playlist | {"id": identifier, "baseline": sorted(playlist["baseline"])}
+            lines.append("# playlist " + json.dumps(record))
+        if self.last_health is not None:
+            lines.append("# health " + json.dumps(self.last_health))
+        lines.extend(json.dumps(job) for job in self.jobs.values())
+        replace_state(self.pending_path, "\n".join(lines) + "\n")
 
     def initialized(self, playlist: str) -> bool:
-        return self.db.execute("SELECT 1 FROM playlists WHERE id=?", (playlist,)).fetchone() is not None
+        return playlist in self.playlists
 
     def unseen(self, playlist: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        seen = {row[0] for row in self.db.execute(
-            "SELECT original_id FROM observations WHERE playlist_id=?", (playlist,)
-        )}
-        return [row for row in rows if row["videoId"] not in seen]
+        baseline = self.playlists.get(playlist, {}).get("baseline", set())
+        return [row for row in rows if row["videoId"] not in baseline
+                and row["videoId"] not in self.downloaded and row["videoId"] not in self.jobs]
 
-    def _enqueue(self, row: dict[str, Any], now: float) -> int:
-        return self.db.execute(
-            """INSERT INTO tracks(original_id,status,next_attempt_at,first_seen_at,updated_at,evidence)
-               VALUES (?,'pending',?,?,?,?) ON CONFLICT(original_id) DO NOTHING""",
-            (row["videoId"], now, now, now, json.dumps(row, ensure_ascii=True)),
-        ).rowcount
-
-    def backfill_liked(self, rows: list[dict[str, Any]], limit: int) -> tuple[int, int]:
-        now = time.time()
-        with self.transaction():
-            baseline = {row[0] for row in self.db.execute(
-                "SELECT original_id FROM observations WHERE playlist_id='LM' AND disposition='baseline'"
-            )}
-            selected = [row for row in rows if row["videoId"] in baseline][:limit]
-            queued = sum(self._enqueue(row, now) for row in selected)
-        return len(selected), queued
+    def enqueue(self, row: dict[str, Any], *, liked: bool) -> None:
+        identifier = row["videoId"]
+        self.jobs[identifier] = {
+            "original_id": identifier, "canonical_id": None, "status": "pending",
+            "attempts": 0, "next_attempt_at": 0, "last_error_code": None,
+            "evidence": row, "liked": liked, "approved": False,
+        }
 
     def snapshot(self, playlist: str, rows: list[dict[str, Any]], *, backfill: bool,
                  complete: bool = True) -> int:
+        if not all(video_id(row.get("videoId")) for row in rows):
+            raise Failure("playlist_row_id")
+        initialized = self.initialized(playlist)
+        if not complete and (initialized or playlist != "LM" or not rows):
+            raise Failure("short_baseline_not_allowed")
+        queue = initialized or backfill
+        fresh = self.unseen(playlist, rows)
         now = time.time()
-        with self.transaction():
-            queue = self.initialized(playlist) or backfill
-            if not complete and (playlist != "LM" or queue or not rows):
-                raise Failure("short_baseline_not_allowed")
-            new = self.unseen(playlist, rows)
-            self.db.execute(
-                """INSERT INTO playlists(id,initialized_at,last_success_at,baseline_complete)
-                   VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET last_success_at=excluded.last_success_at""",
-                (playlist, now, now if complete else 0, complete),
-            )
-            for row in new:
-                identifier = row["videoId"]
-                self.db.execute(
-                    "INSERT INTO observations VALUES (?, ?, ?, ?)",
-                    (playlist, identifier, now, "eligible" if queue else "baseline"),
-                )
-                if queue:
-                    self._enqueue(row, now)
+        record = self.playlists.setdefault(playlist, {
+            "initialized_at": now, "last_success_at": 0, "baseline_complete": complete,
+            "baseline": set() if queue else {row["videoId"] for row in rows},
+        })
+        if complete:
+            record["last_success_at"] = now
+        if queue:
+            for row in fresh:
+                self.enqueue(row, liked=playlist == "LM")
             for row in rows:
-                # Later complete polls can fill missing evidence for durable work.
-                # NULL values never erase earlier catalog evidence.
-                evidence = json.dumps({key: value for key, value in row.items() if value is not None},
-                                      ensure_ascii=True)
-                self.db.execute(
-                    """UPDATE tracks SET evidence=json_patch(evidence, ?)
-                       WHERE original_id=? AND status='retry'""", (evidence, row["videoId"]),
-                )
-            return len(new) if queue else 0
+                identifier = row["videoId"]
+                current = self.jobs.get(identifier)
+                if current and current["status"] in {"pending", "retry"}:
+                    current["evidence"].update({key: value for key, value in row.items() if value is not None})
+                    if playlist == "LM" and identifier not in record["baseline"]:
+                        current["liked"] = True
+        self.save_pending()
+        return len(fresh) if queue else 0
 
-    def approve_videos(self, identifiers: list[str]) -> int:
+    def backfill_liked(self, rows: list[dict[str, Any]], limit: int) -> tuple[int, int]:
+        baseline = self.playlists["LM"]["baseline"]
+        selected = [row for row in rows if row["videoId"] in baseline][:limit]
+        queued = [row for row in selected if row["videoId"] not in self.downloaded
+                  and row["videoId"] not in self.jobs]
+        for row in queued:
+            self.enqueue(row, liked=False)
+        self.save_pending()
+        return len(selected), len(queued)
+
+    def due(self) -> list[dict[str, Any]]:
         now = time.time()
-        approved = 0
-        with self.transaction():
-            for identifier in dict.fromkeys(identifiers):
-                row = self.track(identifier)
-                if row and row["approved_video_at"] is not None:
-                    continue
-                if (not row or row["status"] != "blocked" or row["last_error_code"] not in
-                        REVIEWABLE):
-                    raise Failure("video_not_eligible_for_approval")
-                self.db.execute(
-                    "UPDATE tracks SET approved_video_at=? WHERE original_id=?", (now, identifier),
-                )
-                self.transition(identifier, "pending")
-                approved += 1
-        return approved
-
-    def skip_videos(self, identifiers: list[str]) -> int:
-        now = time.time()
-        skipped = 0
-        with self.transaction():
-            for identifier in dict.fromkeys(identifiers):
-                row = self.track(identifier)
-                if row and row["status"] == "skipped":
-                    continue
-                if not row or row["status"] != "blocked" or row["last_error_code"] not in REVIEWABLE:
-                    raise Failure("video_not_eligible_for_skip")
-                self.transition(identifier, "skipped", code=row["last_error_code"])
-                self.db.execute(
-                    "INSERT INTO reconciliation(delivery_id,action,at) VALUES (?,'skip-video',?)",
-                    (identifier, now),
-                )
-                skipped += 1
-        return skipped
-
-    def liked_as_new(self, identifier: str) -> bool:
-        return self.db.execute(
-            """SELECT 1 FROM observations
-               WHERE playlist_id='LM' AND original_id=? AND disposition='eligible'""",
-            (identifier,),
-        ).fetchone() is not None
-
-    def due(self) -> list[sqlite3.Row]:
-        return self.db.execute(
-            """SELECT * FROM tracks WHERE status IN ('pending','retry') AND next_attempt_at<=?
-               ORDER BY first_seen_at, rowid""", (time.time(),),
-        ).fetchall()
-
-    def track(self, identifier: str) -> sqlite3.Row:
-        return self.db.execute("SELECT * FROM tracks WHERE original_id=?", (identifier,)).fetchone()
+        return [job for job in self.jobs.values()
+                if job["status"] in {"pending", "retry"} and job["next_attempt_at"] <= now]
 
     def transition(self, identifier: str, status: str, *, attempts: int = 0,
                    delay: int = 0, code: str | None = None) -> None:
-        now = time.time()
-        self.db.execute(
-            """UPDATE tracks SET status=?, attempts=attempts+?, next_attempt_at=?,
-               last_error_code=?, updated_at=? WHERE original_id=?""",
-            (status, attempts, now + delay, code, now, identifier),
-        )
+        job = self.jobs[identifier]
+        job.update(status=status, attempts=job["attempts"] + attempts,
+                   next_attempt_at=time.time() + delay, last_error_code=code)
+        self.save_pending()
 
-    def associate(self, original: str, canonical: str) -> str:
-        now = time.time()
-        with self.transaction():
-            self.db.execute(
-                """INSERT INTO canonical_jobs(canonical_id,status,delivery_id,created_at,updated_at)
-                   VALUES (?,'pending',?,?,?) ON CONFLICT(canonical_id) DO NOTHING""",
-                (canonical, canonical, now, now),
-            )
-            self.db.execute("UPDATE tracks SET canonical_id=? WHERE original_id=?", (canonical, original))
-            status = self.db.execute("SELECT status FROM canonical_jobs WHERE canonical_id=?", (canonical,)).fetchone()[0]
-            if status != "pending":
-                code = None if status == "delivered" else "canonical_state"
-                self.transition(original, "retry" if status == "prepared" else status, code=code)
-            return status
+    def complete(self, original: str, canonical: str, description: str) -> None:
+        # Record the canonical ID and its original alias before removing the queue entry.
+        if not video_id(canonical) or not video_id(original):
+            raise Failure("invalid_downloaded_id")
+        lines = []
+        if canonical not in self.downloaded:
+            comment = label(description, limit=len(description))
+            lines.append(f"{canonical} # {comment}\n")
+        if original != canonical and original not in self.downloaded:
+            lines.append(f"{original} # alias_of={canonical}\n")
+        if lines:
+            content = self.downloaded_text
+            if content and not content.endswith("\n"):
+                content += "\n"
+            content += "".join(lines)
+            replace_state(self.downloaded_path, content)
+            self.downloaded_text = content
+            self.downloaded.update((original, canonical))
+        self.jobs.pop(original, None)
+        self.jobs.pop(canonical, None)
+        self.save_pending()
+
+    def review(self, identifiers: list[str], *, approve: bool) -> int:
+        changed = []
+        action = "approval" if approve else "skip"
+        for identifier in dict.fromkeys(identifiers):
+            job = self.jobs.get(identifier)
+            if job and (job["approved"] if approve else job["status"] == "skipped"):
+                continue
+            if not job or job["status"] != "blocked" or job["last_error_code"] not in REVIEWABLE:
+                raise Failure(f"video_not_eligible_for_{action}")
+            changed.append(job)
+        for job in changed:
+            if approve:
+                job.update(approved=True, status="pending", next_attempt_at=0, last_error_code=None)
+            else:
+                job["status"] = "skipped"
+        self.save_pending()
+        return len(changed)
+
+    def reconcile(self, identifier: str, *, mark: bool) -> None:
+        jobs = [job for job in self.jobs.values() if job["status"] in ATTENTION and
+                identifier in (job["original_id"], job["canonical_id"])]
+        if not jobs:
+            raise Failure("delivery_not_reconcilable")
+        for job in jobs:
+            if mark:
+                self.complete(job["original_id"], job["canonical_id"] or job["original_id"],
+                              label(job["evidence"].get("title")))
+            else:
+                job.update(status="pending", attempts=0, next_attempt_at=0, last_error_code=None)
+        if not mark:
+            self.save_pending()
 
     def counts(self) -> dict[str, int]:
-        statuses = ("pending", "retry", "blocked", "uncertain_delivery", "delivered", "ignored_non_music", "skipped")
-        result = dict.fromkeys(statuses, 0)
-        result.update(self.db.execute("SELECT status,count(*) FROM tracks GROUP BY status"))
+        result = dict.fromkeys(STATUSES, 0)
+        result["delivered"] = len(self.downloaded)
+        for job in self.jobs.values():
+            result[job["status"]] += 1
         return result
 
     def summary(self, configured: tuple[str, ...]) -> dict[str, Any]:
-        unset = {"initialized_at": None, "last_success_at": None, "baseline_complete": None}
-        playlists = {identifier: unset for identifier in configured}
-        for row in self.db.execute("SELECT * FROM playlists ORDER BY id"):
-            playlists[row["id"]] = {
-                "initialized_at": utc(row["initialized_at"]),
-                "last_success_at": utc(row["last_success_at"] or None),
-                "baseline_complete": bool(dict(row).get("baseline_complete", True)),
+        playlists = {}
+        for identifier in dict.fromkeys((*configured, *self.playlists)):
+            info = self.playlists.get(identifier, {})
+            playlists[identifier] = {
+                "initialized_at": utc(info.get("initialized_at")),
+                "last_success_at": utc(info.get("last_success_at") or None),
+                "baseline_complete": info.get("baseline_complete"),
             }
-        latest = self.db.execute("SELECT outcome,push,at FROM health").fetchone()
         return {
-            "playlists": playlists, "tracks": self.counts(),
-            "last_health": dict(latest) | {"at": utc(latest["at"])} if latest else None,
-            "unsettled_deliveries": [dict(row) for row in self.db.execute(
-                """SELECT delivery_id,phase,staged_name,final_name,digest FROM delivery_journal
-                   WHERE phase!='delivered' ORDER BY updated_at LIMIT 100"""
-            )],
-            "recent_reconciliation": [dict(row) | {"at": utc(row["at"])} for row in self.db.execute(
-                "SELECT delivery_id,action,at FROM reconciliation ORDER BY id DESC LIMIT 25"
-            )],
-            "attention": [dict(row) for row in self.db.execute(
-                """SELECT original_id,canonical_id,status,last_error_code FROM tracks
-                   WHERE status IN ('retry','blocked','uncertain_delivery') ORDER BY first_seen_at LIMIT 100"""
-            )],
+            "playlists": playlists, "tracks": self.counts(), "last_health": self.last_health,
+            "attention": [{key: job[key] for key in ("original_id", "canonical_id", "status", "last_error_code")}
+                          for job in self.jobs.values() if job["status"] in ATTENTION][:100],
         }
 
     def health(self, outcome: str, push: str) -> None:
-        self.db.execute("INSERT OR REPLACE INTO health VALUES (1,?,?,?)", (outcome, push, time.time()))
+        self.last_health = {"outcome": outcome, "push": push, "at": utc(time.time())}
+        self.save_pending()

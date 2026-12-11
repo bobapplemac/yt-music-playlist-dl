@@ -1,7 +1,6 @@
 import json
 import logging
 import os
-import sqlite3
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -15,11 +14,12 @@ import fcntl
 from catalog import Track
 from common import Busy, Failure, Interrupted
 from config import Config, private
-from delivery import Delivery, validate_output
-from media import filename
+from delivery import cleanup, publish, validate_output
+from media import MediaInfo, filename
 from runtime import BudgetSpent
 from source import Row, snapshot_rows
 from state import State
+from tagging import ALBUM_SOURCE
 
 LOG = logging.getLogger(__name__)
 
@@ -31,7 +31,7 @@ class Adapter(Protocol):
     def resolve(self, row: Row, deadline: float, *, approved: bool = False,
                 trusted: bool = False) -> Track | None: ...
     def acquire(self, track: Track, job: Path, deadline: float,
-                *, on_wait: Callable[[], None] | None = None) -> tuple[Path, str, int | None]: ...
+                *, on_wait: Callable[[], None] | None = None) -> tuple[Path, MediaInfo]: ...
     def push(self, up: bool, message: str, elapsed: int, deadline: float) -> None: ...
 
 
@@ -51,7 +51,8 @@ def worker_lock(config: Config) -> Iterator[None]:
 
 
 def discover(config: Config, state: State, adapter: Adapter, deadline: float, stop: Event,
-             *, initialize: bool = False, dry: bool = False, allow_short_liked: bool = False) -> tuple[bool, bool]:
+             *, initialize: bool = False, dry: bool = False, allow_short_liked: bool = False,
+             initialize_backfill: bool = False) -> tuple[bool, bool]:
     """Return success and whether catalog requests should be deferred this cycle."""
     success = True
     for playlist in config.playlists:
@@ -75,7 +76,7 @@ def discover(config: Config, state: State, adapter: Adapter, deadline: float, st
                     row["videoId"] for row in unseen
                 ], "unavailable": unavailable}))
             else:
-                count = state.snapshot(playlist, rows, backfill=config.backfill and not initialize,
+                count = state.snapshot(playlist, rows, backfill=initialize_backfill if initialize else config.backfill,
                                        complete=complete)
                 if not complete:
                     LOG.warning("playlist=LM reason=operator_accepted_short_baseline")
@@ -101,66 +102,84 @@ def retry(config: Config, state: State, row, error: Failure) -> None:
     LOG.error("track=%s disposition=%s attempt=%d reason=%s", row["original_id"], status, attempts, error.code)
 
 
-def process_jobs(config: Config, state: State, delivery: Delivery, adapter: Adapter,
+def delivery_comment(track: Track, audio: MediaInfo, name: str) -> str:
+    title = " - ".join(filter(None, (" & ".join(track.artists), track.title)))
+    fields = [title]
+    if track.album:
+        fields.append(f"album={track.album}")
+    if track.album_artists and track.album_artists != track.artists:
+        fields.append(f"album_artist={' & '.join(track.album_artists)}")
+    if track.local_single_album:
+        fields.append(f"album_source={ALBUM_SOURCE}")
+    if track.date:
+        fields.append(f"year={track.date}")
+    if track.track:
+        number = f"{track.track}/{track.track_total}" if track.track_total else str(track.track)
+        fields.append(f"track={number}")
+    elif track.track_total:
+        fields.append(f"track_total={track.track_total}")
+
+    fields.extend((f"duration={audio.duration:.1f}s", f"codec={audio.codec}"))
+    if audio.bitrate:
+        fields.append(f"bitrate≈{round(audio.bitrate / 1000)} kb/s")
+    fields.append("audio=transcoded" if audio.transcoded else "audio=preserved")
+    cover = f"{audio.cover_width}x{audio.cover_height}" if audio.cover_width else "none"
+    delivered_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    fields.extend((f"cover={cover}", f"delivered_at={delivered_at}", f"file={name}"))
+    return " | ".join(field.replace("\\", "\\\\").replace("|", "\\|") for field in fields)
+
+
+def process_jobs(config: Config, state: State, adapter: Adapter,
                  deadline: float, stop: Event, progress: Callable[[], None] | None) -> bool:
-    for queued in state.due():
+    for job in state.due():
         if stop.is_set() or time.monotonic() >= deadline:
             break
+        identifier = job["original_id"]
+        if identifier not in state.jobs:
+            continue
         if progress is not None:
             progress()
-        identifier = queued["original_id"]
-        row = state.track(identifier)
-        if row["status"] not in {"pending", "retry"}:
-            continue
-        if row["canonical_id"] and delivery.row(row["canonical_id"]):
-            continue  # Any prepared journal was handled by recovery for this cycle.
+        description = ""
         try:
-            trusted = config.trust_liked and "LM" in config.playlists and state.liked_as_new(identifier)
-            track = adapter.resolve(json.loads(row["evidence"]), deadline,
-                                    approved=row["approved_video_at"] is not None, trusted=trusted)
-            if track is None:
-                state.transition(identifier, "ignored_non_music", code="confirmed_nonmusic")
-                LOG.info("track=%s disposition=ignored_non_music", identifier)
-                continue
-            if state.associate(identifier, track.canonical) != "pending":
-                continue
-            if stop.is_set():
-                break
-            folder = Path(mkdtemp(prefix=".ytm-job-", dir=config.staging))
-            artifact, codec, bitrate = adapter.acquire(track, folder, deadline, on_wait=progress)
-            if stop.is_set() or time.monotonic() >= deadline:
-                break
-            delivery.prepare(track.canonical, artifact, filename(track, artifact.suffix))
-            LOG.info("track=%s codec=%s bitrate=%s disposition=prepared",
-                     identifier, codec, bitrate if bitrate else "unknown")
-            if not stop.is_set() and time.monotonic() < deadline:
-                delivery.publish(delivery.row(track.canonical))
+            trusted = config.trust_liked and "LM" in config.playlists and job["liked"]
+            track = adapter.resolve(job["evidence"], deadline, approved=job["approved"], trusted=trusted)
+            if track is not None:
+                job["canonical_id"] = track.canonical
+                if track.canonical not in state.downloaded:
+                    if stop.is_set():
+                        break
+                    folder = Path(mkdtemp(prefix=".ytm-job-", dir=config.staging))
+                    artifact, audio = adapter.acquire(track, folder, deadline, on_wait=progress)
+                    if stop.is_set() or time.monotonic() >= deadline:
+                        break
+                    name = filename(track, artifact.suffix)
+                    publish(config, track.canonical, artifact, name)
+                    description = delivery_comment(track, audio, name)
+                    LOG.info("track=%s codec=%s bitrate=%s disposition=delivered",
+                             identifier, audio.codec, audio.bitrate or "unknown")
         except (BudgetSpent, Interrupted):
             break
         except Failure as error:
-            resolved = state.track(identifier)["canonical_id"]
-            if resolved and delivery.row(resolved):
-                LOG.error("track=%s reason=%s", identifier, error.code)
-            else:
-                retry(config, state, row, error)
+            retry(config, state, job, error)
             if error.defer:
                 return False
+            continue
         except OSError:
-            resolved = state.track(identifier)["canonical_id"]
-            if resolved and delivery.row(resolved):
-                LOG.error("track=%s reason=delivery_io_failure", identifier)
-            else:
-                retry(config, state, row, Failure("artifact_io_failure"))
+            retry(config, state, job, Failure("artifact_io_failure"))
+            continue
+
+        if track is None:
+            state.transition(identifier, "ignored_non_music", code="confirmed_nonmusic")
+            LOG.info("track=%s disposition=ignored_non_music", identifier)
+        else:
+            state.complete(identifier, track.canonical, description)
     return not stop.is_set()
 
 
 def health_summary(state: State, success: bool) -> tuple[bool, str]:
-    try:
-        counts = state.counts()
-        clear = not any(counts[status] for status in ("retry", "blocked", "uncertain_delivery"))
-        return success and clear, " ".join(f"{key}={value}" for key, value in counts.items())
-    except sqlite3.Error:
-        return False, "state_unavailable"
+    counts = state.counts()
+    clear = not any(counts[status] for status in ("retry", "blocked"))
+    return success and clear, " ".join(f"{key}={value}" for key, value in counts.items())
 
 
 def terminal(config: Config, adapter: Adapter, success: bool, message: str, start: float, deadline: float) -> str:
@@ -184,7 +203,7 @@ def cycle(config: Config, state: State, adapter: Adapter, stop: Event) -> int:
 
     success = False
     next_progress = start + config.kuma_progress_interval
-    discovered = recovered = False
+    discovered = False
 
     def progress() -> None:
         nonlocal next_progress
@@ -192,7 +211,7 @@ def cycle(config: Config, state: State, adapter: Adapter, stop: Event) -> int:
         if now < next_progress or not ready() or work_deadline - now < 1:
             return
         next_progress = now + config.kuma_progress_interval
-        up, counts = health_summary(state, recovered and discovered)
+        up, counts = health_summary(state, discovered)
         try:
             adapter.push(up, "in_progress " + counts, round((now - start) * 1000), work_deadline)
         except (Failure, BudgetSpent, Interrupted, OSError):
@@ -203,18 +222,17 @@ def cycle(config: Config, state: State, adapter: Adapter, stop: Event) -> int:
     notify = progress if config.kuma_enabled and config.kuma_progress_interval else None
     try:
         validate_output(config)
-        delivery = Delivery(config, state)
-        recovered = delivery.recover(ready)
+        cleanup(config, ready)
         adapter.preflight(work_deadline)
         discovered, deferred = discover(config, state, adapter, work_deadline, stop)
-        processed = not deferred and process_jobs(config, state, delivery, adapter, work_deadline, stop, notify)
-        delivery.cleanup(ready)
-        success = recovered and discovered and processed
+        processed = not deferred and process_jobs(config, state, adapter, work_deadline, stop, notify)
+        cleanup(config, ready)
+        success = discovered and processed
     except Failure as error:
         LOG.error("cycle reason=%s", error.code)
     except (BudgetSpent, Interrupted):
         LOG.error("cycle reason=interrupted_or_cycle_budget")
-    except (OSError, sqlite3.Error):
+    except OSError:
         LOG.error("cycle reason=local_io_error")
     success, message = health_summary(state, success)
     outcome = "UP" if success else "DOWN"
@@ -222,7 +240,7 @@ def cycle(config: Config, state: State, adapter: Adapter, stop: Event) -> int:
     LOG.info("cycle=%s push=%s %s", outcome, sent, message)
     try:
         state.health(outcome, sent)
-    except sqlite3.Error:
+    except OSError:
         LOG.error("health_state_write_failed")
         return 1
     return 0 if success and sent != "failed" else 1

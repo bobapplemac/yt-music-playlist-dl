@@ -161,7 +161,7 @@ class MediaTests(unittest.TestCase):
 
         self.assertEqual(self.track.album_artists, ("Various Artists",))
         self.assertEqual(self.track.artwork[0], ART_URL)
-        path, _, _ = self.media(self.tone("aac", "source.m4a"))
+        path, _ = self.media(self.tone("aac", "source.m4a"))
         tagged = MP4(path)
         self.assertEqual(tagged["\xa9ART"], ["First Artist", "Second Artist"])
         self.assertEqual(tagged["aART"], ["Various Artists"])
@@ -179,18 +179,22 @@ class MediaTests(unittest.TestCase):
         ):
             with self.subTest(codec=codec):
                 source = self.tone(encoder, name)
-                tagged, actual, _ = self.media(source)
-                self.assertEqual((actual, tagged.suffix), (codec, extension))
+                tagged, info = self.media(source)
+                self.assertEqual((info.codec, tagged.suffix), (codec, extension))
+                self.assertFalse(info.transcoded)
+                self.assertEqual((info.cover_width, info.cover_height), (64, 64))
+                self.assertAlmostEqual(info.duration, 2, delta=0.1)
                 self.assertEqual(probe(tagged)[0], codec)
 
     def test_approved_audio_can_omit_album_and_cover(self):
         from mutagen.oggopus import OggOpus
 
         track = Track(VIDEO, "Synthetic remix", ("Fixture artist",), "", (), 2, ())
-        result, codec, _ = process(self.tone("libopus", "approved.webm"), self.folder, track,
+        result, info = process(self.tone("libopus", "approved.webm"), self.folder, track,
                                    None, (0, 0), mode="native", bitrate="320k")
         read = OggOpus(result)
-        self.assertEqual(codec, "opus")
+        self.assertEqual(info.codec, "opus")
+        self.assertEqual((info.cover_width, info.cover_height), (0, 0))
         self.assertEqual(read["source_video_id"], [VIDEO])
         self.assertEqual(read["artist"], ["Fixture artist"])
         self.assertNotIn("album", read)
@@ -201,7 +205,7 @@ class MediaTests(unittest.TestCase):
         from tagging import add_local_single_album
 
         track = Track(VIDEO, "Synthetic remix", ("Fixture artist",), "", (), 2, ())
-        result, _, _ = process(self.tone("libopus", "retag.webm"), self.folder, track,
+        result, _ = process(self.tone("libopus", "retag.webm"), self.folder, track,
                                None, (0, 0), mode="native", bitrate="320k")
         self.assertTrue(add_local_single_album(result))
         self.assertFalse(add_local_single_album(result))
@@ -226,12 +230,12 @@ class MediaTests(unittest.TestCase):
         self.assertEqual(dimensions, (160, 90))
         track = Track(VIDEO, "Synthetic video", ("Fixture artist",), "", (), 2, ())
         original = self.tone("libopus", "video.webm")
-        result, _, _ = process(original, self.folder, track, cover, dimensions, mode="native", bitrate="320k")
+        result, _ = process(original, self.folder, track, cover, dimensions, mode="native", bitrate="320k")
         read = OggOpus(result)
         saved = Picture(base64.b64decode(read["metadata_block_picture"][0]))
         self.assertEqual((saved.type, saved.width, saved.height, saved.data), (3, 160, 90, cover))
         result.unlink()
-        result, _, _ = process(original, self.folder, track, None, (0, 0), mode="native", bitrate="320k")
+        result, _ = process(original, self.folder, track, None, (0, 0), mode="native", bitrate="320k")
         self.assertTrue(add_front_cover(result, cover, dimensions))
         self.assertFalse(add_front_cover(result, cover, dimensions))
         read = OggOpus(result)
@@ -257,10 +261,12 @@ class MediaTests(unittest.TestCase):
             probe(source)
         with patch("artwork.fetch", side_effect=Failure("artwork_http_error")) as fetch, \
                 patch("acquisition.download", return_value=source) as download:
-            name, codec, _ = dispatch("media", config, [asdict(track), str(job)])
+            name, info = dispatch("media", config, [asdict(track), str(job)])
         fetch.assert_called_once_with(track.artwork, video_id=VIDEO)
         download.assert_called_once_with(config, VIDEO, job, allow_video=True)
-        self.assertEqual(codec, "aac")
+        self.assertEqual(info["codec"], "aac")
+        self.assertFalse(info["transcoded"])
+        self.assertEqual((info["cover_width"], info["cover_height"]), (0, 0))
         self.assertEqual(probe(job / name)[0], "aac")
         audio = MP4(job / name)
         self.assertEqual(audio["\xa9nam"], [track.title])
@@ -273,17 +279,19 @@ class MediaTests(unittest.TestCase):
         (job / name).unlink()
         with patch("artwork.fetch", return_value=(cover, dimensions)), \
                 patch("acquisition.download", return_value=source):
-            name, _, _ = dispatch("media", config, [asdict(track), str(job)])
+            name, info = dispatch("media", config, [asdict(track), str(job)])
         self.assertEqual(MP4(job / name)["covr"], [cover])
+        self.assertEqual((info["cover_width"], info["cover_height"]), (160, 90))
 
     def test_A14_mp3_fallback_and_explicit_mode(self):
         source = self.tone("pcm_s16le", "source.wav")
-        result, codec, bitrate = self.media(source)
-        self.assertEqual((result.suffix, codec), (".mp3", "mp3"))
-        self.assertGreater(bitrate, 295000)
+        result, info = self.media(source)
+        self.assertEqual((result.suffix, info.codec), (".mp3", "mp3"))
+        self.assertGreater(info.bitrate, 295000)
+        self.assertTrue(info.transcoded)
         result.unlink()
-        result, codec, _ = self.media(self.tone("aac", "source.m4a"), "mp3")
-        self.assertEqual((result.suffix, codec), (".mp3", "mp3"))
+        result, info = self.media(self.tone("aac", "source.m4a"), "mp3")
+        self.assertEqual((result.suffix, info.codec), (".mp3", "mp3"))
 
     def test_A15_corruption_bad_art_and_duration(self):
         with self.assertRaisesRegex(Failure, "artwork_invalid_image"):

@@ -114,10 +114,6 @@ class Config:
     def incoming(self) -> Path:
         return self.output / "import"
 
-    @property
-    def database(self) -> Path:
-        return self.data / "state.db"
-
     @classmethod
     def load(cls, env: Mapping[str, str] = os.environ) -> "Config":
         def boolean(name: str, default: str) -> bool:
@@ -138,8 +134,10 @@ class Config:
             raise ConfigError("DATA_DIR and OUTPUT_DIR must be separate")
         auth = path_value(env.get("YTMUSIC_AUTH_FILE", str(data / "browser.json")), "YTMUSIC_AUTH_FILE")
         cookies = path_value(env.get("YTDLP_COOKIE_FILE", str(data / "cookies.txt")), "YTDLP_COOKIE_FILE")
-        reserved = {data, data / "state.db", data / "state.db-journal", data / "worker.lock"}
+        reserved = {data, data / "state.db", data / "state.db-journal", data / "worker.lock",
+                    data / "downloaded.state", data / "pending.state"}
         if (not auth.is_relative_to(data) or not cookies.is_relative_to(data)
+                or any(path.is_relative_to(name) for path in (auth, cookies) for name in reserved - {data})
                 or auth in reserved or cookies in reserved or auth == cookies
                 or auth.is_relative_to(cookies) or cookies.is_relative_to(auth)):
             raise ConfigError("credential files must use distinct private paths under DATA_DIR")

@@ -11,10 +11,10 @@ ATV = "MUSIC_VIDEO_TYPE_ATV"
 OMV = "MUSIC_VIDEO_TYPE_OMV"
 
 
-def label(value: Any) -> str:
+def label(value: Any, *, limit: int = 512) -> str:
     if not isinstance(value, str):
         return ""
-    return " ".join("".join(c if unicodedata.category(c)[0] != "C" else " " for c in value).split())[:512]
+    return " ".join("".join(c if unicodedata.category(c)[0] != "C" else " " for c in value).split())[:limit]
 
 
 def normalized(value: Any) -> str:

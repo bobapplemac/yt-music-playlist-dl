@@ -1,6 +1,6 @@
 # yt-music-playlist-dl
 
-A synchronous Python service that watches YouTube Music playlists and hands complete, tagged audio files to an independent importer. It defaults to Liked Music (`LM`) and records existing items as a baseline. Removals and reorders leave queued work and delivered files intact.
+A synchronous Python service that watches YouTube Music playlists and hands complete, tagged audio files to an independent importer. It defaults to Liked Music (`LM`) and records existing items as a baseline. Removals and reorders leave queued work and delivered files intact. The worker keeps its download history and queue in `downloaded.state` and `pending.state`.
 
 Configure only playlists whose eligible media you are authorized to download, including canonical audio selected for music-video aliases. If Liked Music contains mixed-rights material, use a dedicated playlist. A streaming subscription alone does not grant export rights.
 

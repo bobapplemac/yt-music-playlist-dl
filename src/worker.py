@@ -63,9 +63,9 @@ def dispatch(operation: str, config: Config, payload: Any) -> Any:
                 if not track.original_video or error.defer:
                     raise
         source = download(config, track.canonical, job, allow_video=track.original_video)
-        path, codec, bitrate = process(source, job, track, cover, dimensions, mode=config.audio_mode,
-                                       bitrate=config.mp3_bitrate)
-        return [path.name, codec, bitrate]
+        path, audio = process(source, job, track, cover, dimensions, mode=config.audio_mode,
+                              bitrate=config.mp3_bitrate)
+        return [path.name, asdict(audio)]
     if operation == "health":
         from health import push
         return push(config.kuma_url, *payload)
