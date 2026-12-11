@@ -71,8 +71,8 @@ fixture_run() {
 }
 
 fixture_run yt-music-playlist-dl status
-test ! -e data/downloaded.state
-test ! -e data/pending.state
+test ! -e data/processed.state
+test ! -e data/queue.state
 mv output output.saved
 if fixture_run yt-music-playlist-dl status > missing-output.log 2>&1; then
     echo "Compose started with a missing bind source" >&2
@@ -102,6 +102,8 @@ with open("status.json") as file:
     status = json.load(file)
 assert status["playlists"]["LM"]["initialized_at"] and status["tracks"]["pending"] == 0
 PY
-test "$(stat -c '%a' data/pending.state)" = 600
+test "$(stat -c '%a' data/processed.state)" = 600
+test "$(stat -c '%a' data/queue.state)" = 600
+test "$(stat -c '%a' data/playlists/LM.json)" = 600
 test -z "$(find output -mindepth 2 -print -quit)"
 echo "Offline Compose smoke passed"

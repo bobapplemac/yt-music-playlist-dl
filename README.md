@@ -1,6 +1,6 @@
 # yt-music-playlist-dl
 
-A synchronous Python service that watches YouTube Music playlists and hands complete, tagged audio files to an independent importer. It defaults to Liked Music (`LM`) and records existing items as a baseline. Removals and reorders leave queued work and delivered files intact. The worker keeps its download history and queue in `downloaded.state` and `pending.state`.
+A synchronous Python service that watches YouTube Music playlists and hands complete, tagged audio files to an independent importer. It defaults to Liked Music (`LM`) and queues existing items on the first scan. Set `SKIP_BACKFILL=true` to start with future additions. Removals and reorders leave queued work and delivered files intact. The worker keeps its download history in `processed.state`, outstanding jobs in `queue.state`, and scan caches under `playlists/`.
 
 Configure only playlists whose eligible media you are authorized to download, including canonical audio selected for music-video aliases. If Liked Music contains mixed-rights material, use a dedicated playlist. A streaming subscription alone does not grant export rights.
 
@@ -14,7 +14,6 @@ The default image is `ghcr.io/bobapplemac/yt-music-playlist-dl:latest`. Use `doc
 docker compose pull
 docker compose run --rm yt-music-playlist-dl auth
 docker compose run --rm yt-music-playlist-dl test-auth
-docker compose run --rm yt-music-playlist-dl init
 docker compose up -d
 docker compose exec yt-music-playlist-dl status
 ```

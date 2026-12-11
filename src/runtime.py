@@ -13,6 +13,7 @@ from typing import Any
 from catalog import Track
 from common import Failure, Interrupted
 from media import MediaInfo
+from source import PlaylistScan, Row
 
 
 class BudgetSpent(Exception):
@@ -22,8 +23,9 @@ class BudgetSpent(Exception):
 class Runtime:
     """Run blocking upstream calls in one disposable child at a time."""
 
-    def __init__(self, stop: Event) -> None:
+    def __init__(self, stop: Event, *, media_limit: int = 105) -> None:
         self.stop = stop
+        self.media_limit = media_limit
 
     def call(self, operation: str, payload: Any, deadline: float, limit: float = 105,
              *, terminal: bool = False, on_wait: Callable[[], None] | None = None) -> Any:
@@ -78,21 +80,19 @@ class Runtime:
     def snapshot(self, playlist: str, limit: int | None, deadline: float):
         return self.call("snapshot", [playlist, limit], deadline)
 
-    def liked_baseline(self, deadline: float) -> tuple[list[dict], bool]:
-        rows, complete = self.call("liked_baseline", None, deadline)
-        return rows, complete
+    def scan_playlist(self, playlist: str, deadline: float, *, cached: Row | None = None) -> PlaylistScan:
+        return PlaylistScan(**self.call("playlist_scan", [playlist, cached], deadline))
 
-    def resolve(self, row: dict, deadline: float, *, approved: bool = False,
-                trusted: bool = False) -> Track | None:
-        resolved = self.call("catalog", [row, approved, trusted], deadline, 40)
-        return Track(**resolved) if resolved is not None else None
+    def resolve(self, row: dict, deadline: float, *, approved: bool = False) -> tuple[Track | None, str]:
+        resolved, category = self.call("catalog", [row, approved], deadline, 40)
+        return Track(**resolved) if resolved is not None else None, category
 
     def existing(self, identifier: str, names: list[str], deadline: float) -> str | None:
         return self.call("existing", [identifier, names], deadline)
 
     def acquire(self, track: Track, job: Path, deadline: float,
                 *, on_wait: Callable[[], None] | None = None) -> tuple[Path, MediaInfo]:
-        name, audio = self.call("media", [asdict(track), str(job)], deadline, on_wait=on_wait)
+        name, audio = self.call("media", [asdict(track), str(job)], deadline, self.media_limit, on_wait=on_wait)
         return job / name, MediaInfo(**audio)
 
     def push(self, up: bool, message: str, elapsed: int, deadline: float) -> None:

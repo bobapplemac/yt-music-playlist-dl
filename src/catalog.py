@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from common import Failure, video_id
-from source import Row, mapping
+from source import VIDEO_TYPES, Row, mapping
 
 ATV = "MUSIC_VIDEO_TYPE_ATV"
 OMV = "MUSIC_VIDEO_TYPE_OMV"
@@ -132,9 +132,10 @@ def video_thumbnails(thumbnails: Any) -> tuple[str, ...]:
     return tuple(sorted(pixels, key=pixels.__getitem__, reverse=True))
 
 
-def approved_video(client, row: Row) -> Track:
+def original_track(client, row: Row, details: Row | None) -> Track:
     identifier = row["videoId"]
-    details = player(client, identifier)
+    if details is None:
+        details = player(client, identifier)
     title = label(details.get("title")) or label(row.get("title"))
     credit = label(details.get("author"))
     credited_artists = artists(row.get("artists")) or ((credit,) if credit else ())
@@ -153,56 +154,50 @@ def approved_video(client, row: Row) -> Track:
                  local_single_album=not album, original_video=True)
 
 
-# Catalog categorization and unavailable release metadata can be overridden
-# by the operator's Liked Music signal. Identity, duration and network errors
-# still fail through the usual validation and retry paths.
-LIKED_ORIGINAL_FALLBACK = {
-    "unsupported_catalog_type", "catalog_type_unknown", "omv_no_confident_match",
-    "omv_resolution_disabled", "omv_ambiguous", "omv_metadata_missing",
+# Identity, duration and network errors still take the usual retry paths.
+ORIGINAL_FALLBACK = {
+    "omv_no_confident_match", "omv_ambiguous", "omv_metadata_missing",
     "omv_candidate_metadata_missing", "catalog_album_id_missing",
     "catalog_title_missing", "catalog_required_metadata_missing", "catalog_square_artwork_missing",
 }
 
 
-def resolve(client, row: Row, *, resolve_videos: bool, approved: bool = False,
-            trusted: bool = False) -> Track | None:
-    if row.get("non_music") is True:
-        return approved_video(client, row) if trusted else None
-    if approved:
-        return approved_video(client, row)
-    try:
-        track = resolve_catalog(client, row, resolve_videos=resolve_videos)
-    except Failure as error:
-        if not trusted or error.code not in LIKED_ORIGINAL_FALLBACK:
-            raise
-        track = None
-    return approved_video(client, row) if trusted and track is None else track
-
-
-def resolve_catalog(client, row: Row, *, resolve_videos: bool) -> Track | None:
-    identifier = row["videoId"]
+def resolve(client, row: Row, *, included: frozenset[str], approved: bool = False) -> tuple[Track | None, str]:
     kind = row.get("videoType")
+    details = None
+    if not kind:
+        details = player(client, row["videoId"])
+        kind = details.get("musicVideoType")
+    category = kind.removeprefix("MUSIC_VIDEO_TYPE_") if isinstance(kind, str) else "OTHER"
+    if category not in VIDEO_TYPES:
+        category = "OTHER"
+    if category not in included:
+        return None, category
+    if approved or kind not in (ATV, OMV) or row.get("non_music") is True:
+        return original_track(client, row, details), category
+    try:
+        return resolve_catalog(client, row, kind, details), category
+    except Failure as error:
+        if error.code not in ORIGINAL_FALLBACK:
+            raise
+    return original_track(client, row, details), category
+
+
+def resolve_catalog(client, row: Row, kind: str, details: Row | None) -> Track:
+    identifier = row["videoId"]
     duration = seconds(row.get("duration_seconds"))
-    if not kind or (kind in (ATV, OMV) and not duration):
-        details = player(client, identifier)
+    if not duration:
+        if details is None:
+            details = player(client, identifier)
         player_type = details.get("musicVideoType")
-        if kind and player_type and kind != player_type:
+        if player_type and kind != player_type:
             raise Failure("catalog_type_mismatch")
-        kind = kind or player_type
         length = details.get("lengthSeconds")
-        duration = duration or (seconds(int(length)) if isinstance(length, str) and
-                                re.fullmatch(r"[0-9]{1,5}", length) else 0)
+        duration = seconds(int(length)) if isinstance(length, str) and re.fullmatch(r"[0-9]{1,5}", length) else 0
     if kind == OMV:
-        if not resolve_videos:
-            raise Failure("omv_resolution_disabled", blocked=True)
         row = resolve_alias(client, row, duration)
         identifier = row["videoId"]
         duration = seconds(row.get("duration_seconds"))
-    elif kind != ATV:
-        if kind in {"MUSIC_VIDEO_TYPE_UGC", "MUSIC_VIDEO_TYPE_PRIVATELY_OWNED_TRACK",
-                    "MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC"}:
-            raise Failure("unsupported_catalog_type", blocked=True)
-        raise Failure("catalog_type_unknown")
 
     album_id = mapping(row.get("album")).get("id")
     if not isinstance(album_id, str) or not re.fullmatch(r"MPRE[A-Za-z0-9_-]{4,80}", album_id):

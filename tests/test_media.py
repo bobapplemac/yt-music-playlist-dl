@@ -10,11 +10,11 @@ from unittest.mock import patch
 from PIL import Image
 
 from artwork import normalize, safe_url
-from catalog import ATV, OMV, Track, resolve
+from catalog import ATV, OMV, Track, resolve, resolve_alias
 from common import Failure
 from delivery import find_existing
-from media import filename, probe, process
-from source import snapshot_rows
+from media import check_aac_encoder, filename, probe, process
+from source import VIDEO_TYPES, snapshot_rows
 from worker import dispatch
 
 AUDIO = "aaaaaaaaaaa"
@@ -45,48 +45,43 @@ class CatalogFixture:
 class CatalogTests(unittest.TestCase):
     def test_A10_catalog_dispositions(self):
         client = CatalogFixture()
-        self.assertIsNone(resolve(client, ROW | {"non_music": True}, resolve_videos=True))
-        self.assertEqual(resolve(client, ROW, resolve_videos=True).canonical, AUDIO)
-        with self.assertRaises(Failure) as failure:
-            resolve(client, ROW | {"videoType": None}, resolve_videos=True)
-        self.assertFalse(failure.exception.blocked)
-        self.assertEqual(failure.exception.code, "catalog_type_unknown")
-        client.songs.append(client.songs[0] | {"videoId": "bbbbbbbbbbb"})
-        with self.assertRaises(Failure) as failure:
-            resolve(client, ROW | {"videoId": VIDEO, "videoType": OMV}, resolve_videos=True)
-        self.assertTrue(failure.exception.blocked)
-        self.assertEqual(failure.exception.code, "omv_ambiguous")
+        track, category = resolve(client, ROW, included=frozenset(VIDEO_TYPES))
+        self.assertEqual((track.canonical, category), (AUDIO, "ATV"))
+        for key in ("ATV", "OMV", "UGC", "OFFICIAL_SOURCE_MUSIC", "FUTURE_TYPE"):
+            with self.subTest(key=key):
+                row = ROW | {"videoType": "MUSIC_VIDEO_TYPE_" + key}
+                self.assertEqual(resolve(client, row, included=frozenset()), (None, key if key in VIDEO_TYPES else "OTHER"))
+        with patch.object(client, "get_song", side_effect=Failure("playlist_rate_limited")):
+            with self.assertRaisesRegex(Failure, "playlist_rate_limited"):
+                resolve(client, ROW | {"videoType": None}, included=frozenset({"OTHER"}))
 
-    def test_approved_video_uses_original_id_without_fabricated_album(self):
-        from unittest.mock import patch
+    def test_approved_video_uses_original_id_and_channel(self):
         client = CatalogFixture()
         with patch.object(client, "get_song", return_value={"videoDetails": {
             "videoId": VIDEO, "title": "Synthetic remix", "lengthSeconds": "2", "author": "Fixture channel",
         }}), patch.object(client, "search", side_effect=AssertionError("unexpected alias search")):
-            track = resolve(client, {"videoId": VIDEO, "videoType": OMV},
-                            resolve_videos=True, approved=True)
+            track, category = resolve(client, {"videoId": VIDEO, "videoType": OMV},
+                                      included=frozenset(VIDEO_TYPES), approved=True)
+        self.assertEqual(category, "OMV")
         self.assertEqual((track.canonical, track.title, track.artists),
                          (VIDEO, "Synthetic remix", ("Fixture channel",)))
         self.assertEqual((track.album, track.album_artists, track.artwork),
                          ("Synthetic remix", ("Fixture channel",), ()))
         self.assertTrue(track.local_single_album)
 
-    def test_trusted_like_preserves_alias_and_falls_back_to_original_audio(self):
-        from unittest.mock import patch
+    def test_all_types_preserve_alias_and_fall_back_to_original_audio(self):
         original = ROW | {"videoId": VIDEO, "videoType": OMV}
-        self.assertEqual(resolve(CatalogFixture(), original, resolve_videos=True, trusted=True).canonical, AUDIO)
+        self.assertEqual(resolve(CatalogFixture(), original, included=frozenset(VIDEO_TYPES))[0].canonical, AUDIO)
         client = CatalogFixture([])
         response = {"videoDetails": {"videoId": VIDEO, "title": "Synthetic video", "lengthSeconds": "2"}}
         with patch.object(client, "get_song", return_value=response):
-            for kind in (OMV, "MUSIC_VIDEO_TYPE_UGC"):
+            for kind in (OMV, "MUSIC_VIDEO_TYPE_UGC", "MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC", None):
                 row = original | {"videoType": kind}
-                resolved = resolve(client, row, resolve_videos=True, trusted=True)
+                resolved, _ = resolve(client, row, included=frozenset(VIDEO_TYPES))
                 self.assertEqual((resolved.canonical, resolved.title), (VIDEO, "Synthetic video"))
-                with self.assertRaises(Failure):
-                    resolve(client, row, resolve_videos=True)
         with patch.object(client, "get_song", return_value={"videoDetails": {"videoId": AUDIO}}):
             with self.assertRaisesRegex(Failure, "catalog_player_identity"):
-                resolve(client, original, resolve_videos=True, trusted=True)
+                resolve(client, original, included=frozenset(VIDEO_TYPES))
 
     def test_original_video_uses_its_ranked_player_thumbnails(self):
         from unittest.mock import patch
@@ -103,7 +98,7 @@ class CatalogTests(unittest.TestCase):
         }}
         client = CatalogFixture([])
         with patch.object(client, "get_song", return_value=response):
-            track = resolve(client, {"videoId": VIDEO}, resolve_videos=True, approved=True)
+            track, _ = resolve(client, {"videoId": VIDEO}, included=frozenset(VIDEO_TYPES), approved=True)
         self.assertTrue(track.original_video)
         self.assertEqual(track.artwork, (large, small))
         self.assertEqual(safe_url(large, video_id=VIDEO), large)
@@ -112,7 +107,7 @@ class CatalogTests(unittest.TestCase):
         with self.assertRaisesRegex(Failure, "artwork_url_rejected"):
             safe_url(large)
 
-    def test_trusted_regular_video_uses_channel_and_playlist_thumbnail(self):
+    def test_regular_video_uses_channel_and_playlist_thumbnail(self):
         thumbnail = f"https://i.ytimg.com/vi/{VIDEO}/hqdefault.jpg"
         row = snapshot_rows([{
             "videoId": VIDEO, "non_music": True,
@@ -123,19 +118,20 @@ class CatalogTests(unittest.TestCase):
         }}
         client = CatalogFixture([])
         with patch.object(client, "get_song", return_value=response):
-            self.assertIsNone(resolve(client, row, resolve_videos=True))
-            track = resolve(client, row, resolve_videos=True, trusted=True)
+            self.assertEqual(resolve(client, row, included=frozenset({"ATV"})), (None, "OTHER"))
+            track, _ = resolve(client, row, included=frozenset(VIDEO_TYPES))
         self.assertEqual((track.canonical, track.title, track.artists, track.artwork),
                          (VIDEO, "A regular upload", ("Fixture channel",), (thumbnail,)))
         self.assertTrue(track.original_video)
 
     def test_A11_alias_requires_artist_identity_and_version(self):
         original = ROW | {"videoId": VIDEO, "videoType": OMV}
-        self.assertEqual(resolve(CatalogFixture(), original, resolve_videos=True).canonical, AUDIO)
+        self.assertEqual(resolve(CatalogFixture(), original, included=frozenset(VIDEO_TYPES))[0].canonical, AUDIO)
+        self.assertEqual(resolve(CatalogFixture(), original, included=frozenset({"ATV"})), (None, "OMV"))
         for difference in ({"title": "Song"}, {"artists": [{"id": "UC33333333", "name": "First Artist"}]},
                            {"duration_seconds": 75}):
             with self.assertRaisesRegex(Failure, "omv_no_confident_match"):
-                resolve(CatalogFixture([ROW | {"resultType": "song"} | difference]), original, resolve_videos=True)
+                resolve_alias(CatalogFixture([ROW | {"resultType": "song"} | difference]), original, 2)
 
 
 class MediaTests(unittest.TestCase):
@@ -143,7 +139,7 @@ class MediaTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.folder = Path(folder.name)
-        self.track = resolve(CatalogFixture(), ROW, resolve_videos=True)
+        self.track, _ = resolve(CatalogFixture(), ROW, included=frozenset(VIDEO_TYPES))
         art = io.BytesIO()
         Image.new("RGB", (64, 64), "teal").save(art, "PNG")
         self.cover, self.dimensions = normalize(art.getvalue())
@@ -154,8 +150,8 @@ class MediaTests(unittest.TestCase):
                         "-i", "sine=frequency=440:duration=2", "-c:a", codec, str(result)], check=True)
         return result
 
-    def media(self, source, mode="native"):
-        return process(source, self.folder, self.track, self.cover, self.dimensions, mode=mode, bitrate="320k")
+    def media(self, source, codec="none", bitrate="320k"):
+        return process(source, self.folder, self.track, self.cover, self.dimensions, codec=codec, bitrate=bitrate)
 
     def test_A12_compilation_and_multi_artist_tags(self):
         from mutagen.mp4 import MP4
@@ -201,7 +197,7 @@ class MediaTests(unittest.TestCase):
 
         track = Track(VIDEO, "Synthetic remix", ("Fixture artist",), "", (), 2, ())
         result, info = process(self.tone("libopus", "approved.webm"), self.folder, track,
-                                   None, (0, 0), mode="native", bitrate="320k")
+                                   None, (0, 0), codec="none", bitrate="320k")
         read = OggOpus(result)
         self.assertEqual(info.codec, "opus")
         self.assertEqual((info.cover_width, info.cover_height), (0, 0))
@@ -216,7 +212,7 @@ class MediaTests(unittest.TestCase):
 
         track = Track(VIDEO, "Synthetic remix", ("Fixture artist",), "", (), 2, ())
         result, _ = process(self.tone("libopus", "retag.webm"), self.folder, track,
-                               None, (0, 0), mode="native", bitrate="320k")
+                               None, (0, 0), codec="none", bitrate="320k")
         self.assertTrue(add_local_single_album(result))
         self.assertFalse(add_local_single_album(result))
         read = OggOpus(result)
@@ -240,12 +236,12 @@ class MediaTests(unittest.TestCase):
         self.assertEqual(dimensions, (160, 90))
         track = Track(VIDEO, "Synthetic video", ("Fixture artist",), "", (), 2, ())
         original = self.tone("libopus", "video.webm")
-        result, _ = process(original, self.folder, track, cover, dimensions, mode="native", bitrate="320k")
+        result, _ = process(original, self.folder, track, cover, dimensions, codec="none", bitrate="320k")
         read = OggOpus(result)
         saved = Picture(base64.b64decode(read["metadata_block_picture"][0]))
         self.assertEqual((saved.type, saved.width, saved.height, saved.data), (3, 160, 90, cover))
         result.unlink()
-        result, _ = process(original, self.folder, track, None, (0, 0), mode="native", bitrate="320k")
+        result, _ = process(original, self.folder, track, None, (0, 0), codec="none", bitrate="320k")
         self.assertTrue(add_front_cover(result, cover, dimensions))
         self.assertFalse(add_front_cover(result, cover, dimensions))
         read = OggOpus(result)
@@ -257,7 +253,7 @@ class MediaTests(unittest.TestCase):
 
         from mutagen.mp4 import MP4
 
-        config = SimpleNamespace(staging=self.folder, audio_mode="native", mp3_bitrate="320k")
+        config = SimpleNamespace(staging=self.folder, transcode_codec="none", transcode_bitrate="320k")
         job = self.folder / "job"
         job.mkdir()
         source = job / "source.mp4"
@@ -273,7 +269,7 @@ class MediaTests(unittest.TestCase):
                 patch("acquisition.download", return_value=source) as download:
             name, info = dispatch("media", config, [asdict(track), str(job)])
         fetch.assert_called_once_with(track.artwork, video_id=VIDEO)
-        download.assert_called_once_with(config, VIDEO, job, allow_video=True)
+        download.assert_called_once_with(config, VIDEO, job)
         self.assertEqual(info["codec"], "aac")
         self.assertFalse(info["transcoded"])
         self.assertEqual((info["cover_width"], info["cover_height"]), (0, 0))
@@ -293,15 +289,33 @@ class MediaTests(unittest.TestCase):
         self.assertEqual(MP4(job / name)["covr"], [cover])
         self.assertEqual((info["cover_width"], info["cover_height"]), (160, 90))
 
-    def test_A14_mp3_fallback_and_explicit_mode(self):
+    def test_A14_conversion_is_opt_in_with_requested_codec_and_bitrate(self):
         source = self.tone("pcm_s16le", "source.wav")
-        result, info = self.media(source)
+        with self.assertRaisesRegex(Failure, "media_native_codec_unsupported"):
+            self.media(source)
+        result, info = self.media(source, "mp3", "192k")
         self.assertEqual((result.suffix, info.codec), (".mp3", "mp3"))
-        self.assertGreater(info.bitrate, 295000)
         self.assertTrue(info.transcoded)
-        result.unlink()
-        result, info = self.media(self.tone("aac", "source.m4a"), "mp3")
-        self.assertEqual((result.suffix, info.codec), (".mp3", "mp3"))
+        stream_bitrate = subprocess.check_output([
+            "ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=bit_rate",
+            "-of", "default=nw=1:nk=1", str(result),
+        ], text=True).strip()
+        self.assertEqual(int(stream_bitrate), 192000)
+        with patch("media.command", return_value=b"older AAC encoder"):
+            with self.assertRaisesRegex(Failure, "dependency_ffmpeg_aac_nmr_unavailable"):
+                check_aac_encoder()
+
+    def test_aac_nmr_standardizes_even_an_aac_source(self):
+        check_aac_encoder()
+        source = self.tone("aac", "source.m4a")
+        output, info = self.media(source, "aac", "256k")
+        self.assertEqual((output.suffix, info.codec), (".m4a", "aac"))
+        self.assertTrue(info.transcoded)
+        profile = subprocess.check_output([
+            "ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=profile",
+            "-of", "default=nw=1:nk=1", str(output),
+        ], text=True).strip()
+        self.assertEqual(profile, "LC")
 
     def test_A15_corruption_bad_art_and_duration(self):
         with self.assertRaisesRegex(Failure, "artwork_invalid_image"):
@@ -313,7 +327,7 @@ class MediaTests(unittest.TestCase):
         source = self.tone("aac", "source.m4a")
         wrong = Track(AUDIO, "Movement", ("Artist",), "Album", ("Artist",), 100, (ART_URL,))
         with self.assertRaisesRegex(Failure, "media_catalog_duration_mismatch"):
-            process(source, self.folder, wrong, self.cover, self.dimensions, mode="native", bitrate="320k")
+            process(source, self.folder, wrong, self.cover, self.dimensions, codec="none", bitrate="320k")
         self.assertEqual(list(self.folder.glob("artifact.*")), [])
 
     def test_A16_hostile_metadata_and_artwork_url(self):

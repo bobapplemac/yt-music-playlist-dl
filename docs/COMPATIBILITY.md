@@ -29,7 +29,7 @@ The build used the signed Debian indexes at archive timestamp `20261207T000000Z`
 
 | Gate | Result | Evidence |
 |---|---|---|
-| A01 | Pass | Synthetic raw pages returned all 175 rows for baseline and exactly the first 100 on a normal LM poll |
+| A01 | Pass | Fixtures covered full initialization, a one-request count-and-overlap check, and full pagination when the head and count disagree or the sweep is due |
 | A02 | Pass | Malformed continuation and injected transaction failure left zero baseline rows and no initialized marker |
 | A03 | Pass | An empty raw shelf initialized normally and a subsequent addition queued |
 | A04 | Pass | Database reopen and separate Compose containers retained state. Alias restart produced one acquisition |
@@ -37,12 +37,12 @@ The build used the signed Debian indexes at archive timestamp `20261207T000000Z`
 | A06 | Pass | Per-playlist baseline did not suppress a new addition elsewhere. Shared IDs produced one job |
 | A07 | Pass | Backfill queued existing items on a new playlist while preserving prior baseline |
 | A08 | Pass | Removal and readdition preserved baseline suppression and pending work |
-| A09 | Pass | A retrying job remained due after it aged out of the LM window |
-| A10 | Pass | Structured nonmusic evidence ignored, ATV resolved, ambiguous OMV blocked, and missing type retried |
+| A09 | Pass | A retrying job remained due after it disappeared from Liked Music |
+| A10 | Pass | Original types filtered before catalog matching. Eligible regular uploads and unmatched videos used original audio, and lookup failures propagated |
 | A11 | Pass | Artist identity, version and duration checks guarded OMV resolution. ATV and OMV shared one handoff |
 | A12 | Pass | Compilation album artist, multiple track artists, track number, total and year round-tripped |
 | A13 | Pass | AAC, Opus, MP3, FLAC and Vorbis fixture codecs and artwork round-tripped. WebM Opus became Ogg Opus |
-| A14 | Pass | Explicit MP3 mode and unsupported PCM generated 320 kbps MP3. Native fixtures stayed native |
+| A14 | Pass | Native fixtures stayed native. FFprobe confirmed the requested 192 kb/s MP3 stream and AAC-LC produced with the FFmpeg 9.1 NMR preset |
 | A15 | Pass | Bad artwork, corrupt audio and duration mismatch rejected. Failed acquisition left import empty and recorded a retry |
 | A16 | Pass | Hostile metadata produced a bounded filename. Untrusted artwork hosts were rejected and subprocess arguments were never shell-interpolated |
 | A17 | Pass | The local import directory contained no stage file. Atomic publication exposed the complete 0640 artifact |
@@ -89,6 +89,18 @@ A cache-free local build passed all 66 network-disabled unit and integration tes
 With the delivery comments added, all 67 tests passed with the edited source mounted read-only in the `r2` runtime and Docker networking disabled. The tests read back comments from a synthetic handoff, checked short alias records and missing optional fields, and verified the reported media properties against generated audio and artwork.
 
 The existing-file check passed all 69 tests with the edited source mounted read-only in the `r3` runtime and Docker networking disabled. Generated audio verified embedded source-ID checks across all supported containers, rejection of mismatched IDs and symlinks, and clearing a prior conflict without reacquisition.
+
+### Playlist filtering and optional conversion
+
+The retained FFmpeg 9.1 build packages `n9.1-7-gb19b76de55-20261130`. The Dockerfile verifies each architecture's archive by SHA-256. [Published FFmpeg archives](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-11-30-12-45)
+
+All 73 tests and the offline Compose smoke passed on both Linux AMD64 and ARM64. The offline publishing guards passed. Synthetic tests exercised first-run baselines, explicit backfill, short scans, migration from `downloaded.state`, preservation of queued jobs, filtering the original video type, and conversion with embedded tags. Live deployment of these revisions is pending.
+
+After making preload the default and splitting the type flags, all 76 tests and the offline Compose smoke passed on both platforms. Fixtures confirmed default queuing of a 175-item snapshot, first-run opt-out, later delivery of new likes, a short initial scan, and each inclusion flag's default and opt-out.
+
+After changing routine Liked Music polling, all 80 tests and the offline Compose smoke passed on both platforms. Fixtures verified the fast first-page check, immediate full pagination on anchor loss, the hourly sweep finding an older entry, and delivery from a short full scan without recording it as complete.
+
+With per-playlist JSON caches and `queue.state`, all 81 offline tests and the Compose smoke passed on AMD64 and ARM64. Fixtures verified unchanged heads, verified prepends, count and order anomalies, configurable sweep timing, migration from `pending.state`, and a restart after queue persistence but before the playlist checkpoint was written.
 
 ## Release checklist
 

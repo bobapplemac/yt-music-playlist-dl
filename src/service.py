@@ -18,7 +18,7 @@ from config import Config, private
 from delivery import cleanup, publish, validate_output, watch_files
 from media import MediaInfo, filename
 from runtime import BudgetSpent
-from source import Row, snapshot_rows
+from source import PlaylistScan, Row, snapshot_rows
 from state import State
 from tagging import ALBUM_SOURCE
 
@@ -28,9 +28,8 @@ LOG = logging.getLogger(__name__)
 class Adapter(Protocol):
     def preflight(self, deadline: float) -> None: ...
     def snapshot(self, playlist: str, limit: int | None, deadline: float) -> list[Row]: ...
-    def liked_baseline(self, deadline: float) -> tuple[list[Row], bool]: ...
-    def resolve(self, row: Row, deadline: float, *, approved: bool = False,
-                trusted: bool = False) -> Track | None: ...
+    def scan_playlist(self, playlist: str, deadline: float, *, cached: Row | None = None) -> PlaylistScan: ...
+    def resolve(self, row: Row, deadline: float, *, approved: bool = False) -> tuple[Track | None, str]: ...
     def existing(self, identifier: str, names: list[str], deadline: float) -> str | None: ...
     def acquire(self, track: Track, job: Path, deadline: float,
                 *, on_wait: Callable[[], None] | None = None) -> tuple[Path, MediaInfo]: ...
@@ -57,33 +56,32 @@ def discover(config: Config, state: State, adapter: Adapter, deadline: float, st
              initialize_backfill: bool = False) -> tuple[bool, bool]:
     """Return success and whether catalog requests should be deferred this cycle."""
     success = True
+    backfill = initialize_backfill or not config.skip_backfill
     for playlist in config.playlists:
         initialized = state.initialized(playlist)
         if initialize and initialized:
             continue
-        limit = config.liked_limit if initialized and playlist == "LM" else None
         if stop.is_set():
             return False, True
         try:
-            complete = True
-            if initialize and allow_short_liked and playlist == "LM":
-                raw, complete = adapter.liked_baseline(deadline)
-            else:
-                raw = adapter.snapshot(playlist, limit, deadline)
-            rows, unavailable = snapshot_rows(raw, limit)
+            cached = None if dry else state.scan_checkpoint(playlist, config.full_sweep_interval)
+            scan = adapter.scan_playlist(playlist, deadline, cached=cached)
+            complete = scan.complete
+            rows, unavailable = snapshot_rows(scan.rows, None)
             if dry:
-                action = "eligible" if initialized or config.backfill else "baseline"
+                action = "eligible" if initialized or backfill else "baseline"
                 unseen = state.unseen(playlist, rows)
                 print(json.dumps({"playlist": playlist, "action": action, "video_ids": [
                     row["videoId"] for row in unseen
-                ], "unavailable": unavailable}))
+                ], "unavailable": unavailable, "scan_complete": complete}))
             else:
-                count = state.snapshot(playlist, rows, backfill=initialize_backfill if initialize else config.backfill,
-                                       complete=complete)
-                if not complete:
-                    LOG.warning("playlist=LM reason=operator_accepted_short_baseline")
-                LOG.info("playlist=%s observed=%d unavailable=%d eligible_observations=%d",
-                         playlist, len(rows), unavailable, count)
+                count = state.snapshot(playlist, rows, backfill=backfill, complete=complete, scan=scan)
+                LOG.info("playlist=%s scope=%s observed=%d unavailable=%d eligible_observations=%d",
+                         playlist, "first_page" if complete is None else "full", len(rows), unavailable, count)
+            if complete is False:
+                reason = "short_poll_snapshot" if initialized else "short_initial_snapshot"
+                LOG.warning("playlist=LM reason=%s", reason)
+                success = success and allow_short_liked
         except Failure as error:
             LOG.error("playlist=%s reason=%s", playlist, error.code)
             success = False
@@ -159,8 +157,7 @@ def process_jobs(config: Config, state: State, adapter: Adapter,
             if blocked:
                 description = existing_comment(canonical)
             else:
-                trusted = config.trust_liked and "LM" in config.playlists and job["liked"]
-                track = adapter.resolve(job["evidence"], deadline, approved=job["approved"], trusted=trusted)
+                track, category = adapter.resolve(job["evidence"], deadline, approved=job["approved"])
                 description = None
                 if track is not None:
                     canonical = job["canonical_id"] = track.canonical
@@ -195,8 +192,8 @@ def process_jobs(config: Config, state: State, adapter: Adapter,
             if description.startswith("matched_existing |"):
                 LOG.info("track=%s disposition=matched_existing", identifier)
         elif not blocked:
-            state.transition(identifier, "ignored_non_music", code="confirmed_nonmusic")
-            LOG.info("track=%s disposition=ignored_non_music", identifier)
+            state.exclude(identifier, category)
+            LOG.info("track=%s disposition=excluded category=%s", identifier, category)
     return not stop.is_set()
 
 

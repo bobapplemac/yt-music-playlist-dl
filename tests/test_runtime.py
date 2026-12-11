@@ -9,23 +9,29 @@ from unittest.mock import patch
 
 from common import Failure, Interrupted
 from runtime import BudgetSpent, Runtime
-from source import liked_baseline, playlist_snapshot, snapshot_rows
+from source import PlaylistScan, ordered_video_ids, playlist_snapshot, scan_playlist, snapshot_rows
 from test_discovery import song
 
 
 class PlaylistFixture:
-    def __init__(self, pages):
+    def __init__(self, pages, count=None):
         self.pages = pages
+        self.count = count
         self.requests = []
 
     def _send_request(self, endpoint, body):
         self.requests.append((endpoint, body.copy()))
         if "browseId" in body:
-            return {"contents": {"twoColumnBrowseResultsRenderer": {"secondaryContents": {
+            renderer = {"secondaryContents": {
                 "sectionListRenderer": {"contents": [{"musicPlaylistShelfRenderer": {
                     "contents": self.pages[0],
                 }}]},
-            }}}}
+            }}
+            if self.count is not None:
+                renderer["tabs"] = [{"tabRenderer": {"content": {"sectionListRenderer": {"contents": [
+                    {"musicResponsiveHeaderRenderer": {"fixture_count": self.count}},
+                ]}}}}]
+            return {"contents": {"twoColumnBrowseResultsRenderer": renderer}}
         token = body["continuation"]
         return {"onResponseReceivedActions": [{"appendContinuationItemsAction": {
             "continuationItems": self.pages[int(token)],
@@ -62,20 +68,51 @@ class UpstreamShapeTests(unittest.TestCase):
         with self.assertRaisesRegex(Failure, "playlist_continuation_incomplete"):
             playlist_snapshot(fixture, "LM", None)
 
-    def test_short_liked_baseline_accepts_only_a_nonempty_count_shortfall(self):
+    def test_liked_scan_accepts_only_a_nonempty_count_shortfall(self):
         fixture = PlaylistFixture([[renderer(0)]])
-        with patch("source.playlist_rows", return_value=([song(0)], True)):
+        short = PlaylistScan([song(0)], [song(0)["videoId"]], 2, False)
+        with patch("source.playlist_rows", return_value=short):
             with self.assertRaisesRegex(Failure, "playlist_count_short"):
                 playlist_snapshot(fixture, "LM", None)
             with self.assertRaisesRegex(Failure, "playlist_count_short"):
                 playlist_snapshot(fixture, "PLfixture", None)
-            self.assertEqual(liked_baseline(fixture), ([song(0)], False))
-        with patch("source.playlist_rows", return_value=([], True)):
+            self.assertEqual(scan_playlist(fixture, "LM"), short)
             with self.assertRaisesRegex(Failure, "playlist_count_short"):
-                liked_baseline(fixture)
+                scan_playlist(fixture, "PLfixture")
+        with patch("source.playlist_rows", return_value=PlaylistScan([], [], 2, False)):
+            with self.assertRaisesRegex(Failure, "playlist_count_short"):
+                scan_playlist(fixture, "LM")
         broken = PlaylistFixture([[renderer(0), cursor(1)], []])
         with self.assertRaisesRegex(Failure, "playlist_continuation_incomplete"):
-            liked_baseline(broken)
+            scan_playlist(broken, "LM")
+
+    def test_count_and_ordered_overlap_control_continuations(self):
+        cached = {"reported_count": 8, "first_page_ids": ordered_video_ids([song(0), song(1), song(2)]),
+                  "full_scan_ids": ordered_video_ids([song(i) for i in range(5)]),
+                  "added_since_full_scan": [song(7)["videoId"]]}
+        cases = [
+            (8, [0, 1, 2], 1),
+            (9, [9, 0, 1], 1),
+            (10, [9, 0, 1], 2),
+            (7, [0, 1, 2], 2),
+            (9, [9, 0, 2], 2),
+            (9, [4, 0, 1], 2),
+            (9, [7, 0, 1], 2),
+            (8, [0, 9, 2], 2),
+            (None, [0, 1, 2], 2),
+        ]
+        with patch("ytmusicapi.parsers.playlists.parse_playlist_header_meta",
+                   side_effect=lambda header: {"trackCount": header["fixture_count"]}):
+            for count, head, requests in cases:
+                with self.subTest(count=count, head=head):
+                    fixture = PlaylistFixture([[*(renderer(i) for i in head), cursor(1)], [renderer(6)]], count)
+                    scan = scan_playlist(fixture, "LM", cached)
+                    observed = head if requests == 1 else [*head, 6]
+                    self.assertEqual(ordered_video_ids(scan.rows), ordered_video_ids([song(i) for i in observed]))
+                    self.assertEqual(scan.reported_count, count)
+                    self.assertEqual(len(fixture.requests), requests)
+                    if requests == 1:
+                        self.assertIsNone(scan.complete)
 
     def test_A03_raw_empty_and_deleted_row(self):
         self.assertEqual(playlist_snapshot(PlaylistFixture([[]]), "LM", None), [])

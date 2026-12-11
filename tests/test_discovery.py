@@ -1,12 +1,14 @@
+import json
 import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from common import Failure
 from config import Config, ConfigError
-from source import snapshot_rows, strict_pages
-from state import State
+from source import VIDEO_TYPES, PlaylistScan, snapshot_rows, strict_pages
+from state import State, replace_state
 
 
 def song(number):
@@ -23,15 +25,14 @@ class DiscoveryTests(unittest.TestCase):
         self.state = State(self.path)
 
     def poll(self, playlist, rows, *, backfill=False):
-        limit = 100 if playlist == "LM" and self.state.initialized(playlist) else None
-        tracks, _ = snapshot_rows(rows, limit)
+        tracks, _ = snapshot_rows(rows, None)
         return self.state.snapshot(playlist, tracks, backfill=backfill)
 
-    def test_A01_full_initial_liked_window(self):
+    def test_A01_full_initial_and_routine_liked_scans(self):
         self.assertEqual(self.poll("LM", [song(i) for i in range(175)]), 0)
-        self.assertEqual(len(self.state.playlists["LM"]["baseline"]), 175)
-        self.assertEqual(self.poll("LM", [song(200)] + [song(i) for i in range(100)] + [song(201)]), 1)
-        self.assertEqual([row["original_id"] for row in self.state.due()], [song(200)["videoId"]])
+        self.assertEqual(len(self.state.baselines["LM"]), 175)
+        self.assertEqual(self.poll("LM", [song(i) for i in range(175)] + [song(201)]), 1)
+        self.assertEqual([row["original_id"] for row in self.state.due()], [song(201)["videoId"]])
 
     def test_explicit_short_baseline_stays_incomplete_after_successful_poll(self):
         self.assertEqual(self.state.snapshot("LM", [song(1)], backfill=False, complete=False), 0)
@@ -53,7 +54,7 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(list(self.path.iterdir()), [path])
 
     def test_manual_downloaded_ids_and_comments_survive_updates(self):
-        path = self.path / "downloaded.state"
+        path = self.path / "processed.state"
         path.write_text("# retained comment\n00000000001 # manual entry")
         self.state = State(self.path)
         self.assertEqual(self.poll("LM", [song(1), song(2)], backfill=True), 1)
@@ -62,19 +63,69 @@ class DiscoveryTests(unittest.TestCase):
                          "# retained comment\n00000000001 # manual entry\n00000000002 # Artist - Track More\n")
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
+    def test_first_launch_records_readable_playlist_baseline(self):
+        self.poll("LM", [song(1) | {"title": "Initial like"}])
+        self.assertEqual((self.path / "processed.state").read_text(), "00000000001 # baseline=LM | Initial like\n")
+        self.assertEqual(State(self.path).counts()["baseline"], 1)
+        self.assertEqual(State(self.path).counts()["delivered"], 0)
+
+    def test_migrates_legacy_downloads_baselines_and_keeps_pending_jobs(self):
+        legacy = self.path / "downloaded.state"
+        legacy.write_text("00000000003 # Artist - Past track\n")
+        pending = self.path / "pending.state"
+        self.state.enqueue(song(2))
+        queued = self.state.jobs["00000000002"]
+        record = {"id": "LM", "baseline": ["00000000001"], "initialized_at": 1,
+                  "last_success_at": 1, "baseline_complete": True}
+        pending.write_text("# playlist " + json.dumps(record) + "\n" + json.dumps(queued) + "\n")
+        migrated = State(self.path)
+        self.assertEqual(migrated.downloaded, {"00000000003"})
+        self.assertEqual(migrated.baselines["LM"], {"00000000001"})
+        self.assertEqual(list(migrated.jobs), ["00000000002"])
+        self.assertFalse((self.path / "processed.state").exists())
+        migrated.health("UP", "sent")
+        self.assertEqual(legacy.read_text(), "00000000003 # Artist - Past track\n")
+        self.assertEqual((self.path / "processed.state").read_text(),
+                         "00000000003 # Artist - Past track\n00000000001 # baseline=LM\n")
+        reopened = State(self.path)
+        self.assertEqual(reopened.counts()["baseline"], 1)
+        self.assertEqual(list(reopened.jobs), ["00000000002"])
+        self.assertTrue((self.path / "playlists/LM.json").is_file())
+        self.assertNotIn("# playlist", (self.path / "queue.state").read_text())
+        reopened.complete("00000000002", "00000000002", "New delivery")
+        self.assertEqual(State(self.path).jobs, {})
+        self.assertTrue(pending.is_file())
+
+    def test_job_survives_if_saving_playlist_cache_is_interrupted(self):
+        row = song(1)
+        scan = PlaylistScan([row], [row["videoId"]], 1, True)
+
+        def interrupt_cache(path, content):
+            if path.name == "LM.json":
+                raise OSError("fixture")
+            replace_state(path, content)
+
+        with patch("state.replace_state", side_effect=interrupt_cache), self.assertRaises(OSError):
+            self.state.snapshot("LM", [row], backfill=True, scan=scan)
+        restarted = State(self.path)
+        self.assertFalse(restarted.initialized("LM"))
+        self.assertEqual(list(restarted.jobs), [row["videoId"]])
+        self.assertEqual(restarted.snapshot("LM", [row], backfill=True, scan=scan), 0)
+        self.assertEqual(State(self.path).playlists["LM"]["full_scan_ids"], [row["videoId"]])
+
     def test_liked_backfill_preserves_baseline_and_prior_delivery(self):
         old = [song(i) for i in range(150)]
         self.poll("LM", old)
         self.poll("LM", [song(999)])
         delivered = song(999)["videoId"]
         self.state.complete(delivered, delivered, "Artist - Track")
-        original = set(self.state.playlists["LM"]["baseline"])
+        original = set(self.state.baselines["LM"])
 
         self.assertEqual(self.state.backfill_liked([song(999), *old], 100), (100, 100))
         self.assertEqual(self.state.backfill_liked([song(999), *old], 100), (100, 0))
         self.assertIn(delivered, self.state.downloaded)
         self.assertEqual([row["original_id"] for row in self.state.due()], [row["videoId"] for row in old[:100]])
-        self.assertEqual(set(self.state.playlists["LM"]["baseline"]), original)
+        self.assertEqual(set(self.state.baselines["LM"]), original)
 
     def test_only_explicitly_approved_video_is_requeued(self):
         first, second = (song(i) for i in (1, 2))
@@ -95,7 +146,6 @@ class DiscoveryTests(unittest.TestCase):
         self.poll("LM", [first])
         self.poll("LM", [first, second])
         self.assertNotIn(first["videoId"], self.state.jobs)
-        self.assertTrue(self.state.jobs[second["videoId"]]["liked"])
         self.state.transition(second["videoId"], "blocked", attempts=1, code="unsupported_catalog_type")
         with self.assertRaisesRegex(Failure, "video_not_eligible_for_skip"):
             self.state.review([second["videoId"], first["videoId"]], approve=False)
@@ -103,9 +153,8 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(self.state.review([second["videoId"]], approve=False), 1)
         self.assertEqual(self.state.review([second["videoId"]], approve=False), 0)
         self.assertEqual(self.poll("LM", [second]), 0)
-        skipped = self.state.jobs.get(second["videoId"])
-        self.assertEqual((skipped["status"], skipped["attempts"], skipped["last_error_code"]),
-                         ("skipped", 1, "unsupported_catalog_type"))
+        self.assertNotIn(second["videoId"], self.state.jobs)
+        self.assertIn(" # skipped | unsupported_catalog_type", (self.path / "processed.state").read_text())
         self.assertEqual(self.state.counts()["blocked"], 0)
         self.assertEqual(self.state.counts()["skipped"], 1)
         self.assertEqual(self.state.due(), [])
@@ -119,7 +168,7 @@ class DiscoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(Failure, "playlist_row_id"):
             self.state.snapshot("LM", [song(1), {}], backfill=False)
         self.assertFalse(self.state.initialized("LM"))
-        self.assertFalse((self.path / "pending.state").exists())
+        self.assertFalse((self.path / "queue.state").exists())
 
     def test_A03_empty_then_addition(self):
         self.assertEqual(self.poll("LM", []), 0)
@@ -159,14 +208,15 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(self.poll("LM", [song(1), song(2)]), 0)
         self.assertEqual(len(self.state.due()), 1)
 
-    def test_A09_retry_after_track_ages_out(self):
+    def test_A09_retry_after_track_disappears_from_playlist(self):
         self.poll("LM", [song(0)], backfill=True)
         self.state.transition(song(0)["videoId"], "retry", code="fixture_failure")
         self.poll("LM", [song(i) for i in range(1, 110)])
         self.assertEqual(self.state.due()[0]["status"], "retry")
 
     def test_A31_config_validation_sanitizes_errors(self):
-        for env in ({"BACKFILL_EXISTING": "maybe"}, {"DATA_DIR": "/data/../tmp"},
+        for env in ({"INCLUDE_UGC": "maybe"}, {"SKIP_BACKFILL": ""}, {"TRANSCODE_CODEC": "flac"},
+                    {"TRANSCODE_BITRATE": "1200k"}, {"DATA_DIR": "/data/../tmp"},
                     {"YTMUSIC_PLAYLISTS": "https://evil.example/?list=LM"},
                     {"KUMA_ENABLED": "true", "KUMA_PUSH_URL": "http://secret.example/api/push/TOKEN"},
                     {"RETRY_MAX_SECONDS": "3"}, {"YTDLP_COOKIE_FILE": "/tmp/outside"}):
@@ -175,3 +225,16 @@ class DiscoveryTests(unittest.TestCase):
             self.assertNotIn("TOKEN", str(error.exception))
         self.assertEqual(Config.load({"YTMUSIC_PLAYLISTS": "LM,VLLM,https://youtube.com/playlist?list=LM"}).playlists,
                          ("LM",))
+
+    def test_skip_backfill_and_each_type_flag_have_explicit_boolean_defaults(self):
+        default = Config.load({})
+        self.assertFalse(default.skip_backfill)
+        self.assertEqual(default.full_sweep_interval, 86400)
+        self.assertEqual(default.include_video_types, frozenset(VIDEO_TYPES))
+        self.assertFalse(Config.load({"SKIP_BACKFILL": "false"}).skip_backfill)
+        self.assertTrue(Config.load({"SKIP_BACKFILL": "true"}).skip_backfill)
+        for category in VIDEO_TYPES:
+            with self.subTest(category=category):
+                config = Config.load({f"INCLUDE_{category}": "false"})
+                self.assertEqual(config.include_video_types, frozenset(VIDEO_TYPES) - {category})
+        self.assertFalse(Config.load({f"INCLUDE_{category}": "false" for category in VIDEO_TYPES}).include_video_types)

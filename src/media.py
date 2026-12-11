@@ -65,21 +65,36 @@ def filename(track: Track, suffix: str) -> str:
     return f"{stem or 'track'} [{track.canonical}]{suffix}"
 
 
+def check_aac_encoder() -> None:
+    features = command(["ffmpeg", "-hide_banner", "-h", "encoder=aac"], timeout=5)
+    if not all(name in features for name in (b"aac_nmr_speed", b"aac_rc", b" nmr ")):
+        raise Failure("dependency_ffmpeg_aac_nmr_unavailable")
+
+
 def process(source: Path, folder: Path, track: Track, cover: bytes | None,
-            dimensions: tuple[int, int], *, mode: str, bitrate: str) -> tuple[Path, MediaInfo]:
-    original_codec, _, duration, _ = probe(source, allow_video=track.original_video)
+            dimensions: tuple[int, int], *, codec: str, bitrate: str, timeout: int = 30) -> tuple[Path, MediaInfo]:
+    original_codec, _, duration, _ = probe(source, allow_video=True)
     if not within_duration(duration, track.duration):
         raise Failure("media_catalog_duration_mismatch")
-    codec = original_codec if mode == "native" and original_codec in NATIVE else "mp3"
+    transcoded = codec != "none"
+    if not transcoded:
+        codec = original_codec
+    if codec not in NATIVE:
+        raise Failure("media_native_codec_unsupported", blocked=True)
     suffix, container = NATIVE[codec]
     destination = folder / ("artifact" + suffix)
-    transcoded = codec != original_codec
-    encode = ["-c:a", "libmp3lame", "-b:a", bitrate] if transcoded else ["-c:a", "copy"]
+    if not transcoded:
+        encode = ["-c:a", "copy"]
+    elif codec == "aac":
+        encode = ["-c:a", "aac", "-profile:a", "aac_low", "-b:a", bitrate,
+                  "-aac_coder", "nmr", "-aac_nmr_speed", "0", "-aac_rc", "cbr"]
+    else:
+        encode = ["-c:a", "libmp3lame", "-b:a", bitrate]
     command([
         "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-n", "-protocol_whitelist", "file,pipe",
         "-i", str(source), "-map", "0:a:0", "-map_metadata", "-1", "-map_chapters", "-1",
         *encode, str(destination),
-    ])
+    ], timeout=timeout)
     try:
         tag(destination, track, cover, dimensions)
     except Failure:
@@ -92,6 +107,6 @@ def process(source: Path, folder: Path, track: Track, cover: bytes | None,
     command([
         "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe",
         "-i", str(destination), "-map", "0:a:0", "-f", "null", "-",
-    ])
+    ], timeout=timeout)
     width, height = dimensions if cover is not None else (0, 0)
     return destination, MediaInfo(codec, measured_bitrate, duration, transcoded, width, height)

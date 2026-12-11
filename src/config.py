@@ -8,6 +8,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from common import ConfigError
+from source import VIDEO_TYPES
 
 PLAYLIST = re.compile(r"(?:PL|OLAK5uy_|RDCLAK5uy_|UU|FL|LL)[A-Za-z0-9_-]{8,100}")
 YOUTUBE = {"music.youtube.com", "youtube.com", "www.youtube.com"}
@@ -91,12 +92,11 @@ class Config:
     auth_file: Path
     cookies: Path
     poll: int
-    liked_limit: int
-    backfill: bool
-    resolve_videos: bool
-    trust_liked: bool
-    audio_mode: str
-    mp3_bitrate: str
+    full_sweep_interval: int
+    skip_backfill: bool
+    include_video_types: frozenset[str]
+    transcode_codec: str
+    transcode_bitrate: str
     kuma_enabled: bool
     kuma_url: str = field(repr=False)
     kuma_progress_interval: int
@@ -135,16 +135,20 @@ class Config:
         auth = path_value(env.get("YTMUSIC_AUTH_FILE", str(data / "browser.json")), "YTMUSIC_AUTH_FILE")
         cookies = path_value(env.get("YTDLP_COOKIE_FILE", str(data / "cookies.txt")), "YTDLP_COOKIE_FILE")
         reserved = {data, data / "state.db", data / "state.db-journal", data / "worker.lock",
-                    data / "downloaded.state", data / "pending.state"}
+                    data / "downloaded.state", data / "processed.state", data / "pending.state",
+                    data / "queue.state", data / "playlists", data / "health.json"}
         if (not auth.is_relative_to(data) or not cookies.is_relative_to(data)
                 or any(path.is_relative_to(name) for path in (auth, cookies) for name in reserved - {data})
                 or auth in reserved or cookies in reserved or auth == cookies
                 or auth.is_relative_to(cookies) or cookies.is_relative_to(auth)):
             raise ConfigError("credential files must use distinct private paths under DATA_DIR")
-        mode = env.get("AUDIO_MODE", "native")
-        rate = env.get("FALLBACK_MP3_BITRATE", "320k")
-        if mode not in {"native", "mp3"} or rate != "320k":
-            raise ConfigError("AUDIO_MODE must be native or mp3 and FALLBACK_MP3_BITRATE must be 320k")
+        types = frozenset(category for category in VIDEO_TYPES if boolean(f"INCLUDE_{category}", "true"))
+        codec = env.get("TRANSCODE_CODEC", "none")
+        if codec not in {"none", "aac", "mp3"}:
+            raise ConfigError("TRANSCODE_CODEC must be none, aac or mp3")
+        rate = env.get("TRANSCODE_BITRATE", "320k" if codec == "mp3" else "256k")
+        if not re.fullmatch(r"[0-9]{2,3}k", rate) or not 32 <= int(rate[:-1]) <= (320 if codec == "mp3" else 512):
+            raise ConfigError("TRANSCODE_BITRATE must be 32k–320k for MP3 or 32k–512k for AAC")
         enabled = boolean("KUMA_ENABLED", "false")
         allow_http = boolean("KUMA_ALLOW_HTTP", "false")
         url = env.get("KUMA_PUSH_URL", "")
@@ -167,10 +171,9 @@ class Config:
             raise ConfigError("invalid LOG_LEVEL")
         return cls(
             playlist_ids(env.get("YTMUSIC_PLAYLISTS", "LM")), data, output, auth, cookies,
-            integer("POLL_INTERVAL", 300), integer("LIKED_MUSIC_LIMIT", 100, maximum=100),
-            boolean("BACKFILL_EXISTING", "false"), boolean("RESOLVE_MUSIC_VIDEOS", "true"),
-            boolean("TRUST_LIKED_MUSIC", "false"),
-            mode, rate, enabled, url, integer("KUMA_PROGRESS_INTERVAL_SECONDS", 120, 0),
+            integer("POLL_INTERVAL", 300), integer("FULL_SWEEP_INTERVAL_SECONDS", 86400),
+            boolean("SKIP_BACKFILL", "false"), types, codec, rate,
+            enabled, url, integer("KUMA_PROGRESS_INTERVAL_SECONDS", 120, 0),
             integer("CYCLE_BUDGET_SECONDS", 900),
             low, high, integer("MAX_ATTEMPTS", 0, 0), level,
         )

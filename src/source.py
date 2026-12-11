@@ -1,5 +1,6 @@
 import logging
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -11,6 +12,35 @@ from common import Failure, video_id
 Row = dict[str, Any]
 LOG = logging.getLogger(__name__)
 NON_MUSIC_PAGE = "MUSIC_PAGE_TYPE_NON_MUSIC_AUDIO_TRACK_PAGE"
+VIDEO_TYPES = ("ATV", "OMV", "UGC", "OFFICIAL_SOURCE_MUSIC", "OTHER")
+
+
+@dataclass(frozen=True)
+class PlaylistScan:
+    rows: list[Row]
+    first_page_ids: list[str]
+    reported_count: int | None
+    complete: bool | None
+
+
+def ordered_video_ids(rows: list[Row]) -> list[str]:
+    return [row["videoId"] for row in rows if video_id(row.get("videoId"))]
+
+
+def matches_cached_head(ids: list[str], count: int | None, cached: Row) -> bool:
+    old_count = cached.get("reported_count")
+    old_head = cached.get("first_page_ids", [])
+    if count is None or type(old_count) is not int or not ids or not old_head:
+        return False
+    added = count - old_count
+    if added == 0:
+        return ids == old_head
+    if not 0 < added < len(ids):
+        return False
+    prefix, overlap = ids[:added], ids[added:]
+    known_ids = set(cached["full_scan_ids"]) | set(old_head) | set(cached.get("added_since_full_scan", []))
+    return (overlap == old_head[:len(overlap)] and len(set(prefix)) == added
+            and not known_ids.intersection(prefix))
 
 
 def mapping(value: Any) -> Row:
@@ -43,13 +73,15 @@ def snapshot_rows(rows: Any, limit: int | None) -> tuple[list[Row], int]:
 def strict_pages(
     initial: Row, follow: Callable[[str], Row], parse: Callable[[Row], Row],
     cursor: Callable[[list[Row]], str | None], limit: int | None,
-) -> list[Row]:
+    *, stop_after_head: Callable[[list[str]], bool] | None = None,
+) -> tuple[list[Row], list[str], bool]:
     from ytmusicapi.continuations import CONTINUATION_ITEMS
     from ytmusicapi.navigation import MRLIR, nav
 
     page = initial.get("contents")
     seen = set()
     rows = []
+    head = []
     while True:
         if not isinstance(page, list):
             raise Failure("playlist_page_schema")
@@ -65,8 +97,14 @@ def strict_pages(
         if (has_cursor != bool(token) or "continuations" in initial
                 or (token is not None and (not isinstance(token, str) or token in seen))):
             raise Failure("playlist_cursor_invalid")
-        if token is None or (limit is not None and len(rows) >= limit):
-            return rows[:limit]
+        if not seen:
+            head = ordered_video_ids(rows)
+        if token is None:
+            return rows[:limit], head, True
+        if limit is not None and len(rows) >= limit:
+            return rows[:limit], head, False
+        if not seen and stop_after_head and stop_after_head(head):
+            return rows, head, False
         seen.add(token)
         page = nav(follow(token), CONTINUATION_ITEMS, True)
         if not isinstance(page, list) or not page:
@@ -124,7 +162,8 @@ def music_client(config: "Config") -> "YTMusic":
         raise Failure("playlist_credentials_invalid", defer="playlist") from None
 
 
-def playlist_rows(client: "YTMusic", playlist: str, limit: int | None) -> tuple[list[Row], bool]:
+def playlist_rows(client: "YTMusic", playlist: str, limit: int | None, *, cached: Row | None = None
+                  ) -> PlaylistScan:
     from ytmusicapi.continuations import get_continuation_token
     from ytmusicapi.navigation import (
         CONTENT, EDITABLE_PLAYLIST_DETAIL_HEADER, HEADER, PAGE_TYPE, PLAYLIST_ID,
@@ -170,22 +209,27 @@ def playlist_rows(client: "YTMusic", playlist: str, limit: int | None) -> tuple[
                 row["non_music"] = True
         return row
 
-    rows = strict_pages(shelf, lambda token: browse({"continuation": token}), parse,
-                        get_continuation_token, limit)
     expected = meta.get("trackCount")
-    short = type(expected) is int and expected > len(rows) and (limit is None or len(rows) < limit)
-    return rows, short
+    count = expected if type(expected) is int and expected >= 0 else None
+
+    def same_head(ids: list[str]) -> bool:
+        return cached is not None and matches_cached_head(ids, count, cached)
+
+    rows, head, reached_end = strict_pages(shelf, lambda token: browse({"continuation": token}), parse,
+                                          get_continuation_token, limit, stop_after_head=same_head)
+    short = count is not None and count > len(rows) and (limit is None or len(rows) < limit)
+    return PlaylistScan(rows, head, count, not short if reached_end else None)
 
 
 def playlist_snapshot(client: "YTMusic", playlist: str, limit: int | None) -> list[Row]:
-    rows, short = playlist_rows(client, playlist, limit)
-    if short:
+    scan = playlist_rows(client, playlist, limit)
+    if scan.complete is False:
         raise Failure("playlist_count_short")
-    return rows
+    return scan.rows
 
 
-def liked_baseline(client: "YTMusic") -> tuple[list[Row], bool]:
-    rows, short = playlist_rows(client, "LM", None)
-    if short and not rows:
+def scan_playlist(client: "YTMusic", playlist: str, cached: Row | None = None) -> PlaylistScan:
+    scan = playlist_rows(client, playlist, None, cached=cached)
+    if scan.complete is False and (playlist != "LM" or not scan.rows):
         raise Failure("playlist_count_short")
-    return rows, not short
+    return scan

@@ -22,7 +22,8 @@ from delivery import find_existing, rename_noreplace, validate_output
 from health import push_url
 from media import MediaInfo
 from service import cycle, delivery_comment
-from state import State
+from source import PlaylistScan, ordered_video_ids
+from state import State, replace_state
 from tagging import tag
 from test_discovery import song
 from test_media import ART_URL, AUDIO, VIDEO
@@ -53,12 +54,16 @@ class FixtureAdapter:
             raise result
         return result
 
-    def resolve(self, row, deadline, *, approved=False, trusted=False):
+    def scan_playlist(self, playlist, deadline, *, cached=None):
+        rows = self.snapshot(playlist, None, deadline)
+        return PlaylistScan(rows, ordered_video_ids(rows), len(rows), True)
+
+    def resolve(self, row, deadline, *, approved=False):
         identifier = row["videoId"]
         if identifier in self.resolve_error:
             raise self.resolve_error[identifier]
         return Track(AUDIO if identifier == VIDEO else identifier, "Song", ("Artist",), "Compilation",
-                     ("Various Artists",), 2, (ART_URL,), 4, 19, "2025")
+                     ("Various Artists",), 2, (ART_URL,), 4, 19, "2025"), "ATV"
 
     def acquire(self, track, job, deadline, *, on_wait=None):
         self.downloads.append(track.canonical)
@@ -87,12 +92,13 @@ class ServiceTests(unittest.TestCase):
         (self.output / "import").mkdir(parents=True)
         (self.output / "staging").mkdir()
         self.env = {"DATA_DIR": str(self.data), "OUTPUT_DIR": str(self.output),
-                    "BACKFILL_EXISTING": "true", "KUMA_ENABLED": "true",
+                    "KUMA_ENABLED": "true",
                     "KUMA_PUSH_URL": "https://fixture.invalid/api/push/OFFLINE_SENTINEL"}
         self.cfg = Config.load(self.env)
         previous = os.umask(0o077)
         self.addCleanup(os.umask, previous)
         self.state = State(self.cfg.data)
+        self.state.snapshot("LM", [], backfill=False)
         self.stop = Event()
         self.adapter = FixtureAdapter(self.cfg.incoming)
         self.final = self.cfg.incoming / FINAL
@@ -105,23 +111,28 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.run_cycle(), 0)
         self.assertEqual(self.adapter.downloads, [AUDIO])
         self.assertEqual(self.state.counts()["delivered"], 2)
-        canonical, alias = (self.data / "downloaded.state").read_text().splitlines()
+        canonical, alias = (self.data / "processed.state").read_text().splitlines()
         self.assertTrue(canonical.startswith(f"{AUDIO} # Artist - Song | album=Compilation"))
         self.assertEqual(alias, f"{VIDEO} # alias_of={AUDIO}")
         self.assertEqual(cycle(self.cfg, State(self.cfg.data), self.adapter, self.stop), 0)
         self.assertEqual(self.adapter.downloads, [AUDIO])
 
-    def test_trust_applies_only_to_new_liked_observations(self):
-        regular = "PLregular123"
-        self.cfg = replace(self.cfg, playlists=("LM", regular), trust_liked=True)
-        self.state.snapshot("LM", [song(1)], backfill=False)
-        self.state.backfill_liked([song(1)], 1)
-        self.adapter.playlists = {"LM": [song(2), song(1)], regular: [song(3)]}
-        with patch.object(self.adapter, "resolve", wraps=self.adapter.resolve) as lookup:
+    def test_policy_exclusion_is_settled_and_can_be_included_on_next_poll(self):
+        self.adapter.playlists["LM"] = [{"videoId": AUDIO, "title": "A regular upload"}]
+        with patch.object(self.adapter, "resolve", return_value=(None, "UGC")):
             self.assertEqual(self.run_cycle(), 0)
-        actual = {args[0]["videoId"]: kwargs["trusted"] for args, kwargs in lookup.call_args_list}
-        self.assertEqual(actual, {song(1)["videoId"]: False, song(2)["videoId"]: True,
-                                  song(3)["videoId"]: False})
+        self.assertEqual(self.state.counts()["excluded"], 1)
+        self.assertEqual(self.adapter.downloads, [])
+        path = self.data / "processed.state"
+        self.assertEqual(path.read_text(), f"{AUDIO} # excluded=UGC | A regular upload\n")
+        without_ugc = State(self.data, frozenset({"ATV"}))
+        self.assertEqual(cycle(self.cfg, without_ugc, self.adapter, self.stop), 0)
+        self.assertEqual(self.adapter.downloads, [])
+        self.state = State(self.data)
+        self.assertEqual(self.run_cycle(), 0)
+        self.assertEqual(self.adapter.downloads, [AUDIO])
+        self.assertEqual(self.state.counts()["excluded"], 0)
+        self.assertEqual(self.state.counts()["delivered"], 1)
 
     def test_A15_failed_acquisition_leaves_no_public_artifact(self):
         self.adapter.playlists["LM"] = [{"videoId": AUDIO}]
@@ -139,7 +150,7 @@ class ServiceTests(unittest.TestCase):
         def stage(*args, **kwargs):
             result = acquire(*args, **kwargs)
             self.assertEqual(list(self.cfg.incoming.iterdir()), [])
-            self.assertFalse((self.data / "downloaded.state").exists())
+            self.assertEqual((self.data / "processed.state").read_text(), "")
             return result
 
         with patch.object(self.adapter, "acquire", side_effect=stage), \
@@ -147,7 +158,7 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(self.run_cycle(), 0)
         self.assertEqual(self.final.read_bytes(), b"offline acquisition adapter fixture")
         self.assertEqual(self.final.stat().st_mode & 0o777, 0o640)
-        self.assertEqual((self.data / "downloaded.state").read_text(),
+        self.assertEqual((self.data / "processed.state").read_text(),
                          f"{AUDIO} # Artist - Song | album=Compilation | album_artist=Various Artists | "
                          "year=2025 | track=4/19 | duration=2.1s | codec=aac | bitrate≈24 kb/s | "
                          f"audio=preserved | cover=64x64 | delivered_at=2026-12-11T15:38:28Z | file={FINAL}\n")
@@ -157,7 +168,7 @@ class ServiceTests(unittest.TestCase):
                       2, (), local_single_album=True)
         comment = delivery_comment(track, MediaInfo("mp3", None, 2, True), FINAL)
         self.state.complete(AUDIO, AUDIO, comment)
-        line = (self.data / "downloaded.state").read_text()
+        line = (self.data / "processed.state").read_text()
         self.assertIn(r"Song \|", line)
         self.assertIn("album_source=single_title_fallback", line)
         self.assertIn("audio=transcoded | cover=none", line)
@@ -205,7 +216,12 @@ class ServiceTests(unittest.TestCase):
 
     def test_downloaded_record_wins_if_pending_cleanup_is_interrupted(self):
         self.state.snapshot("LM", [{"videoId": AUDIO}], backfill=True)
-        with patch.object(self.state, "save_pending", side_effect=RuntimeError("crash")):
+        def crash_on_pending(path, content):
+            if path.name == "queue.state":
+                raise RuntimeError("crash")
+            replace_state(path, content)
+
+        with patch("state.replace_state", side_effect=crash_on_pending):
             with self.assertRaises(RuntimeError):
                 self.state.complete(AUDIO, AUDIO, "Artist - Song")
         self.state = State(self.data)
@@ -240,7 +256,7 @@ class ServiceTests(unittest.TestCase):
             "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=duration=2",
             "-c:a", "aac", str(path),
         ], check=True)
-        track = self.adapter.resolve({"videoId": AUDIO}, time.monotonic() + 5)
+        track, _ = self.adapter.resolve({"videoId": AUDIO}, time.monotonic() + 5)
         tag(path, track, None, (0, 0))
 
     def test_existing_canonical_file_skips_alias_download(self):
@@ -252,7 +268,7 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(existing.read_bytes(), before)
         self.assertFalse(self.final.exists())
         self.assertEqual(self.adapter.downloads, [])
-        self.assertEqual((self.data / "downloaded.state").read_text(),
+        self.assertEqual((self.data / "processed.state").read_text(),
                          f"{AUDIO} # matched_existing | file={existing.name}\n"
                          f"{VIDEO} # alias_of={AUDIO}\n")
         self.assertEqual(self.adapter.pushes, [True])
@@ -278,6 +294,58 @@ class ServiceTests(unittest.TestCase):
         with self.assertLogs("service", "ERROR"):
             self.assertEqual(self.run_cycle(), 1)
         self.assertTrue(self.final.exists())
+        self.assertEqual(self.adapter.pushes, [False])
+
+    def test_due_full_sweep_reaches_newly_visible_older_entry(self):
+        old = [song(i) for i in range(175)]
+        self.state.add_baseline("LM", {row["videoId"]: row for row in old})
+        scan = PlaylistScan(old, ordered_video_ids(old[:60]), 175, True)
+        self.state.snapshot("LM", old, backfill=False, scan=scan)
+        self.cfg = replace(self.cfg, full_sweep_interval=7200)
+        self.state.playlists["LM"]["last_full_scan_at"] -= 3601
+        self.assertIsNotNone(self.state.scan_checkpoint("LM", self.cfg.full_sweep_interval))
+        self.state.playlists["LM"]["last_full_scan_at"] -= 3600
+        self.adapter.playlists["LM"] = old + [{"videoId": AUDIO}]
+        with patch.object(self.adapter, "scan_playlist", wraps=self.adapter.scan_playlist) as lookup:
+            self.assertEqual(self.run_cycle(), 0)
+            self.assertIsNone(lookup.call_args.kwargs["cached"])
+        self.assertEqual(self.adapter.scans, [("LM", None)])
+        self.assertEqual(self.adapter.downloads, [AUDIO])
+        cached = State(self.data).playlists["LM"]
+        self.assertEqual(cached["full_scan_ids"], ordered_video_ids(old) + [AUDIO])
+
+    def test_quick_poll_queues_new_likes_without_replacing_full_cache(self):
+        old, tail = song(5), song(6)
+        rows = [old, tail, tail]
+        self.state.add_baseline("LM", {row["videoId"]: row for row in rows})
+        self.state.snapshot("LM", [old, tail], backfill=False,
+                            scan=PlaylistScan(rows, [old["videoId"]], 7, True))
+        before = self.state.summary(("LM",))["playlists"]["LM"]
+        quick = PlaylistScan([{"videoId": AUDIO}, old], [AUDIO, old["videoId"]], 8, None)
+        with patch.object(self.adapter, "scan_playlist", return_value=quick) as lookup:
+            self.assertEqual(self.run_cycle(), 0)
+            self.assertEqual(lookup.call_args.kwargs["cached"]["full_scan_ids"], ordered_video_ids(rows))
+        reopened = State(self.data)
+        after = reopened.summary(("LM",))["playlists"]["LM"]
+        self.assertEqual(after["last_full_scan_at"], before["last_full_scan_at"])
+        self.assertEqual(after["last_success_at"], before["last_success_at"])
+        cached = reopened.scan_checkpoint("LM", 86400)
+        self.assertEqual(cached["full_scan_ids"], ordered_video_ids(rows))
+        self.assertEqual(cached["first_page_ids"], [AUDIO, old["videoId"]])
+        self.assertEqual(cached["reported_count"], 8)
+        self.assertEqual(cached["added_since_full_scan"], [AUDIO])
+        self.assertEqual(self.adapter.downloads, [AUDIO])
+
+    def test_short_routine_liked_poll_delivers_and_keeps_last_complete_timestamp(self):
+        before = self.state.summary(("LM",))["playlists"]["LM"]
+        self.assertTrue(before["last_full_scan_complete"])
+        with patch.object(self.adapter, "scan_playlist", return_value=PlaylistScan([{"videoId": AUDIO}], [AUDIO], 2, False)):
+            self.assertEqual(self.run_cycle(), 1)
+        playlist = State(self.data).summary(("LM",))["playlists"]["LM"]
+        self.assertTrue(playlist["baseline_complete"])
+        self.assertFalse(playlist["last_full_scan_complete"])
+        self.assertEqual(playlist["last_success_at"], before["last_success_at"])
+        self.assertEqual(self.adapter.downloads, [AUDIO])
         self.assertEqual(self.adapter.pushes, [False])
 
     def test_A25_auth_or_rate_limit_defers_related_source(self):
@@ -399,7 +467,7 @@ class CLITests(unittest.TestCase):
         self.env = os.environ | {
             "PYTHONPATH": str(SOURCE), "DATA_DIR": str(data), "OUTPUT_DIR": str(output),
             "KUMA_ENABLED": "true", "KUMA_PUSH_URL": "https://fixture.invalid/api/push/OFFLINE",
-            "POLL_INTERVAL": "60", "BACKFILL_EXISTING": "true", "OFFLINE_TEST_ROOT": str(self.root),
+            "POLL_INTERVAL": "60", "OFFLINE_TEST_ROOT": str(self.root),
         }
 
     def cli(self, *args, wait=False, env=None):
@@ -436,7 +504,7 @@ class CLITests(unittest.TestCase):
         self.assertEqual((self.root / "pushed").read_text(), "up\n")
 
     def test_A24_unavailable_state_sends_one_down(self):
-        path = self.root / "data" / "pending.state"
+        path = self.root / "data" / "queue.state"
         path.write_bytes(b"corrupt synthetic text state fixture")
         path.chmod(0o600)
         code, _, err = self.cli("sync")
@@ -471,32 +539,62 @@ class CLITests(unittest.TestCase):
         code, output, err = self.cli("dry-run", env={"OFFLINE_TEST_MODE": "read"})
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(output)["video_ids"], [AUDIO])
+        self.assertEqual(json.loads(output)["action"], "eligible")
         self.assertEqual(list(data.iterdir()), [])
         self.assertFalse((self.root / "pushed").exists())
-        self.assertEqual(self.cli("init", env={"OFFLINE_TEST_MODE": "read"})[0], 0)
-        before = (data / "pending.state").read_bytes()
+        self.assertEqual(self.cli("init", env={"OFFLINE_TEST_MODE": "read", "SKIP_BACKFILL": "true"})[0], 0)
+        before = (data / "queue.state").read_bytes()
         self.assertEqual(self.cli("dry-run")[0], 0)
         code, output, err = self.cli("status")
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(output)["tracks"]["pending"], 0)
-        self.assertEqual((data / "pending.state").read_bytes(), before)
+        self.assertEqual((data / "queue.state").read_bytes(), before)
         self.assertFalse((self.root / "pushed").exists())
+
+    def test_first_run_with_short_initial_snapshot_reports_shortfall_and_delivers(self):
+        code, _, err = self.cli("sync", env={"OFFLINE_TEST_MODE": "short"})
+        self.assertEqual(code, 1, err)
+        self.assertIn("short_initial_snapshot", err)
+        state = State(self.root / "data")
+        self.assertEqual(state.downloaded, {AUDIO})
+        self.assertEqual(state.counts()["baseline"], 0)
+        self.assertEqual(state.counts()["pending"], 0)
+        self.assertFalse(state.summary(("LM",))["playlists"]["LM"]["baseline_complete"])
+        self.assertEqual((self.root / "pushed").read_text(), "down\n")
+
+    def test_init_queues_full_snapshot_by_default_without_downloading(self):
+        code, _, err = self.cli("init", env={"OFFLINE_TEST_MODE": "full"})
+        self.assertEqual(code, 0, err)
+        state = State(self.root / "data")
+        self.assertEqual(state.counts()["pending"], 175)
+        self.assertEqual(state.counts()["baseline"], 0)
+        self.assertFalse(list((self.root / "output" / "import").iterdir()))
+
+    def test_skip_backfill_baselines_existing_likes_and_delivers_new_ones(self):
+        env = {"SKIP_BACKFILL": "true", "OFFLINE_TEST_MODE": "read"}
+        code, _, err = self.cli("sync", env=env)
+        self.assertEqual(code, 0, err)
+        self.assertFalse(list((self.root / "output" / "import").iterdir()))
+        self.assertEqual(State(self.root / "data").baselines["LM"], {AUDIO})
+        code, _, err = self.cli("sync", env={"OFFLINE_TEST_MODE": "new_like"})
+        self.assertEqual(code, 0, err)
+        self.assertEqual(State(self.root / "data").downloaded, {song(1)["videoId"]})
 
     def test_fresh_short_full_backfill_queues_without_downloading(self):
         code, _, err = self.cli("init", "--backfill", "--allow-short-liked-baseline",
-                                env={"OFFLINE_TEST_MODE": "full_short"})
+                                env={"OFFLINE_TEST_MODE": "full_short", "SKIP_BACKFILL": "true"})
         self.assertEqual(code, 0, err)
         state = State(self.root / "data")
         self.assertEqual(len(state.jobs), 175)
         self.assertEqual(state.jobs[AUDIO]["status"], "pending")
-        self.assertTrue(state.jobs[AUDIO]["liked"])
         self.assertFalse(state.summary(("LM",))["playlists"]["LM"]["baseline_complete"])
         self.assertFalse((self.root / "pushed").exists())
-        self.assertFalse((self.root / "data" / "downloaded.state").exists())
+        self.assertEqual((self.root / "data" / "processed.state").read_text(), "")
         self.assertFalse(list((self.root / "output" / "import").iterdir()))
 
     def test_opt_in_short_liked_initialization_is_forward_only(self):
-        code, _, err = self.cli("init", "--allow-short-liked-baseline")
+        code, _, err = self.cli("init", "--allow-short-liked-baseline",
+                                env={"OFFLINE_TEST_MODE": "short", "SKIP_BACKFILL": "true"})
         self.assertEqual(code, 0, err)
         code, output, err = self.cli("status")
         self.assertEqual(code, 0, err)

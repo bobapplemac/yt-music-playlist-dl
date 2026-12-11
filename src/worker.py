@@ -32,23 +32,26 @@ def dependencies() -> None:
 
 def dispatch(operation: str, config: Config, payload: Any) -> Any:
     if operation == "dependencies":
+        if config.transcode_codec == "aac":
+            from media import check_aac_encoder
+            check_aac_encoder()
         return dependencies()
     if operation == "existing":
         from delivery import find_existing
         identifier, names = payload
         return find_existing(config.incoming, identifier, names)
-    if operation in {"snapshot", "liked_baseline", "catalog"}:
-        from source import liked_baseline, music_client, playlist_snapshot
+    if operation in {"snapshot", "playlist_scan", "catalog"}:
+        from source import music_client, playlist_snapshot, scan_playlist
         client = music_client(config)
         with client:
-            if operation == "liked_baseline":
-                return liked_baseline(client)
+            if operation == "playlist_scan":
+                return asdict(scan_playlist(client, *payload))
             if operation == "snapshot":
                 return playlist_snapshot(client, *payload)
             from catalog import resolve
-            row, approved, trusted = payload
-            track = resolve(client, row, resolve_videos=config.resolve_videos, approved=approved, trusted=trusted)
-            return asdict(track) if track else None
+            row, approved = payload
+            track, category = resolve(client, row, included=config.include_video_types, approved=approved)
+            return [asdict(track) if track else None, category]
     if operation == "media":
         from acquisition import download
         from artwork import fetch
@@ -66,9 +69,10 @@ def dispatch(operation: str, config: Config, payload: Any) -> Any:
             except Failure as error:
                 if not track.original_video or error.defer:
                     raise
-        source = download(config, track.canonical, job, allow_video=track.original_video)
-        path, audio = process(source, job, track, cover, dimensions, mode=config.audio_mode,
-                              bitrate=config.mp3_bitrate)
+        source = download(config, track.canonical, job)
+        path, audio = process(source, job, track, cover, dimensions, codec=config.transcode_codec,
+                              bitrate=config.transcode_bitrate,
+                              timeout=config.budget if config.transcode_codec != "none" else 30)
         return [path.name, asdict(audio)]
     if operation == "health":
         from health import push

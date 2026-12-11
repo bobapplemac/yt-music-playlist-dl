@@ -27,7 +27,7 @@ def cli(argv: list[str] | None) -> argparse.Namespace:
     commands = parser.add_subparsers(dest="command")
     for name, help_text in {
         "run": "poll until stopped (default)", "sync": "run one poll and delivery cycle",
-        "init": "baseline new playlists", "auth": "configure browser authentication",
+        "init": "initialize new playlists without downloading", "auth": "configure browser authentication",
         "test-auth": "check local dependencies and read one private Liked Music row",
         "status": "show read-only state", "dry-run": "discover without persisting or acquiring",
         "backfill-liked": "queue up to 100 recent Liked Music baseline entries",
@@ -38,7 +38,7 @@ def cli(argv: list[str] | None) -> argparse.Namespace:
                 "--allow-short-liked-baseline", action="store_true",
                 help="explicitly accept a Liked Music count shortfall after all cursor pages are read",
             )
-            command.add_argument("--backfill", action="store_true", help="queue all entries in new playlists")
+            command.add_argument("--backfill", action="store_true", help="queue new playlists even with SKIP_BACKFILL=true")
     approve = commands.add_parser("approve-video", help="queue specific blocked videos for original audio")
     approve.add_argument("video_ids", metavar="VIDEO_ID", nargs="+")
     skip = commands.add_parser("skip-video", help="skip specific catalog blocks while retaining their history")
@@ -146,7 +146,7 @@ def sync(config: Config, runtime: Runtime, stop: Event) -> int:
     with worker_lock(config):
         started = time.monotonic()
         try:
-            state = State(config.data)
+            state = State(config.data, config.include_video_types)
         except (OSError, ConfigError, Failure) as error:
             sent = terminal(config, runtime, False, "state_unavailable", started, started + config.budget)
             LOG.error("cycle=DOWN push=%s reason=%s", sent,
@@ -164,7 +164,7 @@ def dispatch(args: argparse.Namespace, config: Config, runtime: Runtime, stop: E
         print("Local dependencies and private playlist access passed. Media auth was not tested.")
         return 0
     if action in {"status", "dry-run"}:
-        state = State(config.data)
+        state = State(config.data, config.include_video_types)
         if action == "status":
             print(json.dumps(state.summary(config.playlists), indent=2))
             return 0
@@ -186,7 +186,7 @@ def dispatch(args: argparse.Namespace, config: Config, runtime: Runtime, stop: E
         if action == "auth":
             setup_auth(config)
             return 0
-        state = State(config.data)
+        state = State(config.data, config.include_video_types)
         if action == "init":
             success, _ = discover(config, state, runtime, deadline, stop, initialize=True,
                                   allow_short_liked=args.allow_short_liked_baseline, initialize_backfill=args.backfill)
@@ -235,7 +235,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             signal.signal(signal.SIGTERM, request_stop)
             signal.signal(signal.SIGINT, request_stop)
-        return dispatch(args, config, Runtime(stop), stop)
+        media_limit = config.budget if config.transcode_codec != "none" else 105
+        return dispatch(args, config, Runtime(stop, media_limit=media_limit), stop)
     except ConfigError as error:
         print(f"configuration: {error}", file=sys.stderr)
         return 2

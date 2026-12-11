@@ -4,7 +4,7 @@ All automated tests offline with fake playlist/catalog/acquisition/health adapte
 
 | ID | Scenario | Expected |
 |---|---|---|
-| A01 | New LM with 150+ items | Full baseline, zero downloads; next poll limited to 100 |
+| A01 | New LM with 150+ items | Queue the full initial scan by default, or baseline it with `SKIP_BACKFILL=true`. Routine polls reuse a matching count and head overlap, scan through anomalies, and sweep fully at the configured interval |
 | A02 | Init pagination failure | No initialized marker or partial baseline |
 | A03 | Valid empty playlist | Initializes normally; first addition queued |
 | A04 | Rebuild/restart | State retained; no duplicate work |
@@ -12,12 +12,12 @@ All automated tests offline with fake playlist/catalog/acquisition/health adapte
 | A06 | Multiple playlists, shared IDs | One canonical job; baseline in A does not suppress new addition in B |
 | A07 | Backfill true on new playlist | Existing eligible items queued; no reset of older playlists |
 | A08 | Unliked/reliked or removed/readded | No deletion; same ID suppressed |
-| A09 | Failed item ages out of last 100 | Durable pending job still retried |
-| A10 | Nonmusic, official audio, OMV ambiguous, missing fields | Correct ignore/accept/block/retry distinctions |
+| A09 | Failed item disappears from the playlist | Durable pending job still retried |
+| A10 | Playlist types and catalog metadata | Filter original video types before matching. Use original audio for eligible entries without a confident match, and retry failed lookups |
 | A11 | OMV and ATV alias | One canonical delivery; no title-only matching |
 | A12 | Compilation and multiple artists | Correct album artist, track artist and optional tags |
 | A13 | AAC, Opus, MP3 fixtures | Native codec preserved; correct extension/container and embedded artwork |
-| A14 | MP3 fallback | Only when configured/needed; no lossy-to-FLAC |
+| A14 | Optional AAC and MP3 conversion | Native codec preserved by default. Selected presets encode the requested format and bitrate |
 | A15 | Bad art, corrupt audio, duration mismatch | Invalid catalog art or audio prevents publication and is retried or blocked. Original-video audio can publish when its optional thumbnail is unavailable |
 | A16 | Hostile filename, metadata, URL | No traversal, shell execution, secret disclosure or arbitrary fetch |
 | A17 | Watch folder sees only completed file | Atomic no-clobber handoff; no partial files |

@@ -5,6 +5,7 @@ from pathlib import Path
 
 import main
 from common import Interrupted
+from source import PlaylistScan, ordered_video_ids
 from test_discovery import song
 from test_service import AUDIO, FixtureAdapter
 
@@ -13,11 +14,13 @@ MODE = os.environ.get("OFFLINE_TEST_MODE")
 
 
 class OfflineAdapter(FixtureAdapter):
-    def __init__(self, stop):
+    def __init__(self, stop, *, media_limit):
         super().__init__(ROOT / "output" / "import")
         self.stop = stop
         if MODE in {"read", "processing"}:
             self.playlists["LM"] = [{"videoId": AUDIO}]
+        elif MODE == "new_like":
+            self.playlists["LM"] = [{"videoId": AUDIO}, song(1)]
 
     def preflight(self, deadline):
         if MODE == "lock":
@@ -25,10 +28,14 @@ class OfflineAdapter(FixtureAdapter):
             while not (ROOT / "unblock").exists() and time.monotonic() < deadline:
                 time.sleep(0.01)
 
-    def liked_baseline(self, deadline):
-        if MODE == "full_short":
-            return [{"videoId": AUDIO}] + [song(index) for index in range(174)], False
-        return [{"videoId": AUDIO}], False
+    def scan_playlist(self, playlist, deadline, *, cached=None):
+        if MODE in {"full", "full_short"}:
+            rows = [{"videoId": AUDIO}] + [song(index) for index in range(174)]
+            complete = MODE == "full"
+            return PlaylistScan(rows, ordered_video_ids(rows[:60]), 175 if complete else 200, complete)
+        if MODE == "short":
+            return PlaylistScan([{"videoId": AUDIO}], [AUDIO], 2, False)
+        return super().scan_playlist(playlist, deadline, cached=cached)
 
     def acquire(self, track, job, deadline, *, on_wait=None):
         if MODE == "processing":
