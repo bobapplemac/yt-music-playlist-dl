@@ -76,18 +76,27 @@ Delivery means the application successfully handed the file to the watch directo
 
 Always retain the original downstream file when testing upgrade eligibility. If native imports work but downstream upgrade requires MP3, set `AUDIO_MODE=mp3` for future jobs after testing. MP3 conversion uses 320 kbps and cannot improve fidelity. The default preserves supported codecs, including remuxing WebM Opus to Ogg Opus. The pipeline compares container duration with catalog duration using the greater of five seconds or three percent and fully decodes the output. Missing required catalog fields block publication. Disc numbering is omitted because the verified catalog shape provides no reliable values.
 
-## Build and test
+## Pull and update the deployment
 
-The image uses the pinned Debian and Deno bases and Debian indexes dated `20261207T000000Z`. Python packages resolve from `requirements.in` at build time using compatible wheels. Compose disables the build cache so a normal build fetches current dependencies. For a direct Docker build, use `--no-cache`. The [validated lock](requirements-validated.lock) records an earlier tested set and can be used as a reference when diagnosing a dependency regression. Review upstream playlist, catalog, and EJS compatibility when resolved versions change. The build uses public package and image registries. Test execution requires no network.
+Keep `compose.yaml`, `config.env`, `data` and `output` in the deployment directory. The Compose file pulls `ghcr.io/bobapplemac/yt-music-playlist-dl:latest` by default. Set `YTMUSIC_IMAGE` in the shell or Compose `.env` to select a tag or digest. If GHCR requires authentication, use `docker login ghcr.io` with package read access before pulling.
 
 ```sh
-docker build --no-cache -t yt-music-playlist-dl:local .
-docker run --rm --network none \
-  --mount "type=bind,source=$PWD/tests,target=/app/tests,readonly" \
-  --env PYTHONPATH=/app --entrypoint python yt-music-playlist-dl:local \
-  -m unittest discover -s /app/tests -v
-sh tests/container_smoke.sh
+docker compose pull
+docker compose up -d
 ```
+
+## Build, test, and publish from source
+
+Run these from the source checkout.
+
+```sh
+make help
+make test smoke
+```
+
+`make image` (also available as `make build`) uses the repository Dockerfile and bypasses the build cache so Python packages resolve from `requirements.in` each time. The Debian and Deno base digests and the Debian archive timestamp remain pinned. The [validated lock](requirements-validated.lock) records an earlier tested dependency set. Review upstream playlist, catalog, and EJS compatibility when resolved versions change. The build uses public package and image registries. The test suite and Compose smoke use disposable fixtures without network access. The publishing smoke uses a local Git remote and a fake Docker executable.
+
+`make image` archives the checked-out commit for a clean build and records its revision on the image. A dirty checkout can still build for development. `make publish` requires a clean checkout, fetches `origin/main` to check that it contains the commit, and requires a local image from that commit. It runs the offline tests against the image ID and checks the destination tag still points to that image before pushing. Authenticate Docker with a GitHub token that has package write access. The image is built for the local Docker builder's platform. Release tags increase in order as `r1`, `r2`, and so on. Use the same tag for `make image TAG=r1` and `make publish TAG=r1`. Publishing first reserves the number with an annotated Git tag that records the exact image ID. After the numbered upload succeeds, publishing updates `:latest` if that revision is still the highest. If an upload is interrupted, retry the same release with the original local image. A rebuild has a new image ID and needs a new release number once the old number has been reserved. The default tag is `latest`. Use `IMAGE` and `SOURCE_URL` to target a fork. [GitHub Container Registry publishing](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)
 
 For development without Docker, install `requirements.in` in a Python 3.13 virtualenv and put FFmpeg, FFprobe and Deno 2.6 or later on PATH. Run `PYTHONPATH=src python -m unittest discover -s tests -v`.
 

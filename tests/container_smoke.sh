@@ -1,11 +1,15 @@
 #!/bin/sh
 set -eu
 
+docker_bin="${DOCKER:-docker}"
+image="${YTMUSIC_IMAGE:-yt-music-playlist-dl:local}"
+unset YTMUSIC_IMAGE
+
 compose() {
     if [ -n "${DOCKER_COMPOSE_BIN:-}" ]; then
         "$DOCKER_COMPOSE_BIN" "$@"
     else
-        docker compose "$@"
+        "$docker_bin" compose "$@"
     fi
 }
 
@@ -21,12 +25,13 @@ cat > "$fixture/offline.yaml" <<'YAML'
 services:
   yt-music-playlist-dl:
     network_mode: none
+    pull_policy: never
 YAML
 project="ytm-smoke-$(basename "$fixture" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9-')"
 export COMPOSE_PROJECT_NAME="$project"
 cd "$fixture"
 
-docker image inspect yt-music-playlist-dl:local > image.json
+"$docker_bin" image inspect "$image" > image.json
 compose config --format json > resolved.json
 python3 - <<'PY'
 import json
@@ -41,12 +46,15 @@ with open("resolved.json") as file:
 service = config["services"]["yt-music-playlist-dl"]
 assert service["user"] == f"{os.environ['PUID']}:{os.environ['PGID']}"
 assert service["init"] and service["cap_drop"] == ["ALL"]
-assert service["build"]["no_cache"]
+assert "build" not in service
+assert service["image"] == "ghcr.io/bobapplemac/yt-music-playlist-dl:latest"
 assert not service.get("ports") and not config.get("volumes")
 assert {mount["target"] for mount in service["volumes"]} == {"/data", "/output"}
 assert all(mount["type"] == "bind" and not mount.get("bind", {}).get("create_host_path")
            for mount in service["volumes"])
 PY
+
+export YTMUSIC_IMAGE="$image"
 
 fixture_run() {
     compose -f compose.yaml -f offline.yaml run --rm --no-deps "$@"

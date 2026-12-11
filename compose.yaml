@@ -1,9 +1,6 @@
 services:
   yt-music-playlist-dl:
-    build:
-      context: .
-      no_cache: true
-    image: yt-music-playlist-dl:local
+    image: "${YTMUSIC_IMAGE:-ghcr.io/bobapplemac/yt-music-playlist-dl:latest}"
     container_name: yt-music-playlist-dl
     restart: unless-stopped
     init: true
